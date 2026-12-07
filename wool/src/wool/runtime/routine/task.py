@@ -122,8 +122,9 @@ class Task(Generic[W]):
     :param exception:
         Exception information if task execution failed.
     :param tag:
-        Descriptive label identifying the call site, formatted as
-        ``module.qualname:lineno`` by the ``@routine`` wrapper.
+        Descriptive label identifying the routine's definition site,
+        formatted as ``module.qualname:lineno`` by the ``@routine``
+        wrapper. Every call of one routine carries the same tag.
     :param runtime_context:
         The active :class:`RuntimeContext` captured at construction
         time by :meth:`__post_init__` if not supplied. Ships
