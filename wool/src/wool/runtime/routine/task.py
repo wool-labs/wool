@@ -184,8 +184,9 @@ class Task(Generic[W]):
             )
         # stacklevel=3 attributes the warnings to the caller of the
         # dataclass __init__; construction through a subscripted alias
-        # or dataclasses.replace adds a frame. Accepted for warnings that
-        # live one minor release.
+        # or dataclasses.replace adds a frame, and dataclasses.replace
+        # re-warns for a deprecated value carried over from the source
+        # Task. Accepted for warnings that live one minor release.
         if self.timeout:
             warnings.warn(
                 "Task.timeout is deprecated and will be removed in 0.18; it is "
@@ -284,7 +285,10 @@ class Task(Generic[W]):
         :param task:
             A :class:`protocol.Task` message.
         :returns:
-            A :class:`Task` instance with all fields restored.
+            A :class:`Task` instance with every field restored except
+            the deprecated ``timeout`` and ``exception``, which take
+            their defaults; a ``timeout`` sent by an older peer is
+            ignored.
         """
         loads = cloudpickle.loads
         runtime_context = (
@@ -307,7 +311,8 @@ class Task(Generic[W]):
         """Serialize this Task to a protobuf message.
 
         The callable, arguments, and proxy are serialized with
-        :data:`wool.__serializer__`.
+        :data:`wool.__serializer__`. The deprecated ``timeout`` and
+        ``exception`` fields are not written.
 
         :returns:
             A :class:`protocol.Task` message.
@@ -340,8 +345,8 @@ class TaskException:
 
     The runtime neither produces nor transports this record: a
     routine's failure reaches the caller as the original exception,
-    re-raised with its type and traceback. Instantiating it emits a
-    `DeprecationWarning`.
+    re-raised with its type and traceback. Constructing, copying, or
+    unpickling it emits a `DeprecationWarning`.
 
     .. deprecated:: 0.17.1
        Will be removed in 0.18.
