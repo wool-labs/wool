@@ -1,5 +1,6 @@
 import _thread
 import asyncio
+import copy
 import pickle
 import warnings
 from typing import AsyncGenerator
@@ -463,6 +464,73 @@ class TestTask:
         # Act & assert
         with pytest.warns(DeprecationWarning, match="Task.exception"):
             sample_task(exception=deprecated_task_exception)
+
+    @pytest.mark.parametrize("exception", ["", 0, False])
+    def test___post_init___should_warn_when_exception_falsy_but_not_none(
+        self, sample_task, exception
+    ):
+        """Test post-init flags any non-None exception, falsy or not.
+
+        Given:
+            A falsy ``exception`` argument that is not ``None``.
+        When:
+            A `Task` is instantiated with it.
+        Then:
+            It should emit a DeprecationWarning naming ``Task.exception``.
+        """
+        # Act & assert
+        with pytest.warns(DeprecationWarning, match="Task.exception"):
+            sample_task(exception=exception)
+
+    def test_timeout_should_not_warn_when_read_or_assigned(self, sample_task):
+        """Test the deprecated timeout field is silent on access.
+
+        Given:
+            A `Task` built with the default ``timeout``.
+        When:
+            ``timeout`` is assigned and read back.
+        Then:
+            It should emit no DeprecationWarning and return the
+            assigned value.
+        """
+        # Arrange
+        task = sample_task()
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+
+            # Act
+            task.timeout = 30
+            result = task.timeout
+
+        # Assert
+        assert result == 30
+
+    def test_exception_should_not_warn_when_read_or_assigned(
+        self, sample_task, deprecated_task_exception
+    ):
+        """Test the deprecated exception field is silent on access.
+
+        Given:
+            A `Task` built with the default ``exception``.
+        When:
+            ``exception`` is assigned and read back.
+        Then:
+            It should emit no DeprecationWarning and return the
+            assigned value.
+        """
+        # Arrange
+        task = sample_task()
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+
+            # Act
+            task.exception = deprecated_task_exception
+            result = task.exception
+
+        # Assert
+        assert result is deprecated_task_exception
 
     @pytest.mark.parametrize("field", ["timeout", "exception"])
     def test___post_init___should_attribute_warning_to_caller_when_deprecated_field_given(  # noqa: E501
@@ -1163,6 +1231,7 @@ class TestTask:
         # Assert
         assert task.timeout == 0
         assert task.id == baseline.id
+        assert task.callable.__name__ == baseline.callable.__name__
         assert task.args == baseline.args
         assert task.kwargs == baseline.kwargs
         assert task.caller == baseline.caller
@@ -2543,6 +2612,37 @@ class TestRoutineScope:
         # Assert
         assert task.exception is None
 
+    @pytest.mark.asyncio
+    async def test_routine_scope_should_not_record_exception_when_async_generator_raises(  # noqa: E501
+        self, sample_task, mock_worker_proxy_cache
+    ):
+        """Test routine_scope leaves task.exception unset on a stream failure.
+
+        Given:
+            A Task whose async-generator routine raises ``ValueError``
+            on its first iteration, and an active proxy pool.
+        When:
+            The routine is iterated inside ``routine_scope()``.
+        Then:
+            It should leave ``task.exception`` as ``None``.
+        """
+
+        # Arrange
+        async def failing_stream():
+            raise ValueError("stream-failure")
+            yield
+
+        task = sample_task(callable=failing_stream)
+
+        # Act
+        with pytest.raises(ValueError):
+            async with routine_scope(task) as routine:
+                async for _ in cast(AsyncGenerator, routine):
+                    pass
+
+        # Assert
+        assert task.exception is None
+
 
 class TestAsyncGenAcloseParity:
     """Stdlib parity pins for ``async-generator.aclose`` semantics.
@@ -2832,3 +2932,55 @@ class TestTaskException:
         assert [
             w.filename for w in caught if issubclass(w.category, DeprecationWarning)
         ] == [__file__]
+
+    def test___init_subclass___should_warn_deprecated(self):
+        """Test subclassing TaskException flags it as deprecated.
+
+        Given:
+            The deprecated `TaskException` class.
+        When:
+            A subclass of it is defined.
+        Then:
+            It should emit a DeprecationWarning naming ``TaskException``.
+        """
+        # Act & assert
+        with pytest.warns(DeprecationWarning, match="TaskException"):
+
+            class _Subclass(TaskException):
+                pass
+
+    def test___reduce_ex___should_warn_deprecated_when_copied(
+        self, deprecated_task_exception
+    ):
+        """Test copying a TaskException flags it as deprecated.
+
+        Given:
+            An existing `TaskException` instance.
+        When:
+            It is copied with ``copy.copy``.
+        Then:
+            It should emit a DeprecationWarning naming ``TaskException``.
+        """
+        # Act & assert
+        with pytest.warns(DeprecationWarning, match="TaskException"):
+            copy.copy(deprecated_task_exception)
+
+    @pytest.mark.parametrize("protocol", range(2, pickle.HIGHEST_PROTOCOL + 1))
+    def test___reduce_ex___should_warn_deprecated_when_unpickled(
+        self, deprecated_task_exception, protocol
+    ):
+        """Test unpickling a TaskException flags it as deprecated.
+
+        Given:
+            A `TaskException` pickled with protocol 2 or later.
+        When:
+            The bytes are unpickled.
+        Then:
+            It should emit a DeprecationWarning naming ``TaskException``.
+        """
+        # Arrange
+        data = pickle.dumps(deprecated_task_exception, protocol=protocol)
+
+        # Act & assert
+        with pytest.warns(DeprecationWarning, match="TaskException"):
+            pickle.loads(data)
