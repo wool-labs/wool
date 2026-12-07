@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import ipaddress
 import os
+import tomllib
 import uuid
 from collections.abc import Callable
 from collections.abc import Coroutine
@@ -68,6 +69,16 @@ class CertificateFiles(NamedTuple):
     ca_pem: bytes
     key_pem: bytes
     cert_pem: bytes
+
+
+def project_table() -> dict[str, Any]:
+    """Return the ``[project]`` table of the package's ``pyproject.toml``.
+
+    This is the table the build reads the package's metadata and
+    dependency bounds from.
+    """
+    with (Path(__file__).parents[1] / "pyproject.toml").open("rb") as handle:
+        return tomllib.load(handle)["project"]
 
 
 def discovery_root() -> Path:

@@ -1,11 +1,10 @@
 import pathlib
 import re
-import tomllib
 
+from tests.helpers import project_table
 from wool.protocol import wire_pb2
 from wool.protocol import wire_pb2_grpc
 
-_PYPROJECT = pathlib.Path(__file__).parents[2] / "pyproject.toml"
 _NAME = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 _FLOOR = re.compile(r">=\s*([0-9][0-9A-Za-z.+!*-]*)")
 _PROTOBUF_GENCODE = re.compile(
@@ -15,8 +14,7 @@ _PROTOBUF_GENCODE = re.compile(
 
 
 def _declared_floor(distribution: str) -> str:
-    with _PYPROJECT.open("rb") as handle:
-        dependencies = tomllib.load(handle)["project"]["dependencies"]
+    dependencies = project_table()["dependencies"]
     for dependency in dependencies:
         name_match = _NAME.match(dependency)
         if name_match and name_match.group(1).lower() == distribution.lower():
