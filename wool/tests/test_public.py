@@ -1,5 +1,7 @@
 import contextvars
 
+import pytest
+
 import wool
 
 
@@ -198,6 +200,31 @@ def test_wool_error_should_subclass_exception_not_runtime_error():
     # Arrange, act, & assert
     assert issubclass(wool.WoolError, Exception)
     assert not issubclass(wool.WoolError, RuntimeError)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        name
+        for name in wool.__all__
+        if isinstance(getattr(wool, name), type)
+        and issubclass(getattr(wool, name), BaseException)
+    ],
+)
+def test_exported_exception_should_report_the_wool_module(name):
+    """Test each exported exception reports the top-level package as its module.
+
+    Given:
+        An exception or warning class defined in a wool submodule and
+        re-exported from the wool package.
+    When:
+        Its __module__ attribute is read.
+    Then:
+        It should be "wool", so tracebacks name it wool.<name> rather
+        than its private definition site.
+    """
+    # Arrange, act, & assert
+    assert getattr(wool, name).__module__ == "wool"
 
 
 def test_serializer_singleton_should_return_same_instance():

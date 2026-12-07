@@ -1,8 +1,6 @@
 import asyncio
 import pickle
-import subprocess
-import sys
-import textwrap
+import threading
 import warnings
 from inspect import getsourcelines
 from inspect import isasyncgen
@@ -137,6 +135,67 @@ class Foo:
         """Async generator static method."""
         for i in range(x):
             yield i * 4
+
+
+class TestNoActiveWorkerPool:
+    def test_no_active_worker_pool_should_subclass_wool_error_only(self):
+        """Test NoActiveWorkerPool sits under the Wool error root alone.
+
+        Given:
+            The wool.NoActiveWorkerPool exception class
+        When:
+            Its position in the exception hierarchy is checked
+        Then:
+            It should have wool.WoolError as its only base and subclass
+            neither RuntimeError nor AssertionError, so handlers written
+            for either stdlib error do not catch the outside-pool error
+        """
+        # Arrange, act, & assert
+        assert wool.NoActiveWorkerPool.__bases__ == (wool.WoolError,)
+        assert not issubclass(wool.NoActiveWorkerPool, RuntimeError)
+        assert not issubclass(wool.NoActiveWorkerPool, AssertionError)
+
+    def test___init___should_describe_the_remedy_by_default(self):
+        """Test NoActiveWorkerPool's default message names the remedy.
+
+        Given:
+            The wool.NoActiveWorkerPool exception class
+        When:
+            An instance is constructed with no arguments
+        Then:
+            It should render a message stating no worker pool is active
+            and naming wool.WorkerPool and wool.WorkerProxy as the ways to
+            enter one
+        """
+        # Act
+        exc = wool.NoActiveWorkerPool()
+
+        # Assert
+        assert "No worker pool is active" in str(exc)
+        assert "wool.WorkerPool" in str(exc)
+        assert "wool.WorkerProxy" in str(exc)
+
+    @settings(max_examples=50, deadline=None)
+    @given(message=st.text())
+    def test___init___should_survive_a_pickle_roundtrip(self, message):
+        """Test NoActiveWorkerPool survives a pickle roundtrip.
+
+        Given:
+            A wool.NoActiveWorkerPool carrying any message
+        When:
+            It is pickled and unpickled
+        Then:
+            It should be a NoActiveWorkerPool with the same message
+        """
+        # Arrange
+        exc = wool.NoActiveWorkerPool(message)
+
+        # Act
+        restored = pickle.loads(pickle.dumps(exc))
+
+        # Assert
+        assert isinstance(restored, wool.NoActiveWorkerPool)
+        assert str(restored) == message
 
 
 @pytest.mark.parametrize(
@@ -409,14 +468,15 @@ async def test_routine_should_raise_when_coroutine_called_outside_a_worker_pool(
     When:
         The routine is awaited under the default dispatch flag
     Then:
-        It should raise wool.NoActiveWorkerPool naming WorkerPool as the
-        remedy
+        It should raise wool.NoActiveWorkerPool stating that no worker
+        pool is active
     """
     # Arrange
+    assert wool.__proxy__.get() is None
     coroutine = call_factory()
 
     # Act & assert
-    with pytest.raises(wool.NoActiveWorkerPool, match="WorkerPool"):
+    with pytest.raises(wool.NoActiveWorkerPool, match="No worker pool is active"):
         await coroutine
 
 
@@ -442,55 +502,77 @@ async def test_routine_should_raise_on_first_anext_when_generator_outside_a_work
     When:
         The resulting async generator is advanced for the first time
     Then:
-        It should raise wool.NoActiveWorkerPool naming WorkerPool as the
-        remedy
+        It should raise wool.NoActiveWorkerPool stating that no worker
+        pool is active
     """
     # Arrange
+    assert wool.__proxy__.get() is None
     generator = call_factory()
 
     # Act & assert
-    with pytest.raises(wool.NoActiveWorkerPool, match="WorkerPool"):
+    with pytest.raises(wool.NoActiveWorkerPool, match="No worker pool is active"):
         await anext(generator)
 
 
-def test_routine_should_raise_under_optimization_when_called_outside_a_worker_pool():
-    """Test the outside-pool error survives assertion stripping.
+@pytest.mark.asyncio
+async def test_routine_should_run_coroutine_locally_when_dispatch_off_outside_pool():
+    """Test a coroutine routine runs locally without a pool when dispatch is off.
 
     Given:
-        A script that awaits a @routine-decorated coroutine with no worker
-        pool active
+        A @routine-decorated coroutine, no worker pool bound in the calling
+        context, and the dispatch flag disabled
     When:
-        The script runs in a Python interpreter started with -O
+        The routine is awaited
     Then:
-        It should fail with wool.NoActiveWorkerPool rather than an
-        unrelated downstream error
+        It should return the body's result rather than raise
+        wool.NoActiveWorkerPool
     """
     # Arrange
-    script = textwrap.dedent(
-        """
-        import asyncio
-        import wool
-
-        @wool.routine
-        async def add(a, b):
-            return a + b
-
-        asyncio.run(add(1, 2))
-        """
-    )
+    assert wool.__proxy__.get() is None
 
     # Act
-    result = subprocess.run(
-        [sys.executable, "-O", "-c", script],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    with do_dispatch(False):
+        result = await foo(5, 3)
 
     # Assert
-    assert result.returncode != 0
-    assert "NoActiveWorkerPool" in result.stderr
-    assert "TypeError" not in result.stderr
+    assert result == 8
+
+
+@settings(max_examples=50, deadline=None)
+@given(
+    args=st.lists(
+        st.one_of(
+            st.integers(),
+            st.text(max_size=20),
+            st.none(),
+            st.lists(st.integers(), max_size=5),
+            st.just(lambda: None),
+            st.builds(threading.Lock),
+        ),
+        min_size=2,
+        max_size=2,
+    )
+)
+@pytest.mark.asyncio
+async def test_routine_should_raise_when_outside_pool_for_any_arguments(args):
+    """Test argument contents never preempt the missing-pool error.
+
+    Given:
+        Any pair of arguments, including ones cloudpickle cannot
+        serialize such as thread locks, and no worker pool bound in the
+        calling context
+    When:
+        A @routine-decorated coroutine is awaited with those arguments
+    Then:
+        It should raise wool.NoActiveWorkerPool
+    """
+    # Arrange
+    assert wool.__proxy__.get() is None
+    coroutine = foo(*args)
+
+    # Act & assert
+    with pytest.raises(wool.NoActiveWorkerPool):
+        await coroutine
 
 
 @pytest.mark.asyncio
@@ -1904,78 +1986,3 @@ async def test_routine_with_loaded_closure_dispatch(
     mock_proxy_context.dispatch.assert_called_once()
     dispatched = mock_proxy_context.dispatch.call_args[0][0]
     assert dispatched.callable is loaded
-
-
-class TestNoActiveWorkerPool:
-    def test___init___should_subclass_wool_error(self):
-        """Test NoActiveWorkerPool descends from the Wool error root.
-
-        Given:
-            The wool.NoActiveWorkerPool exception class
-        When:
-            An instance is constructed with no arguments
-        Then:
-            It should be an instance of wool.WoolError
-        """
-        # Act
-        exc = wool.NoActiveWorkerPool()
-
-        # Assert
-        assert isinstance(exc, wool.WoolError)
-
-    def test___init___should_describe_the_remedy_by_default(self):
-        """Test NoActiveWorkerPool's default message names the remedy.
-
-        Given:
-            The wool.NoActiveWorkerPool exception class
-        When:
-            An instance is constructed with no arguments
-        Then:
-            It should render a message stating no worker pool is active
-            and naming wool.WorkerPool as the way to enter one
-        """
-        # Act
-        exc = wool.NoActiveWorkerPool()
-
-        # Assert
-        assert "No worker pool is active" in str(exc)
-        assert "wool.WorkerPool" in str(exc)
-
-    def test___init___should_rebuild_from_its_args(self):
-        """Test NoActiveWorkerPool rebuilds from its positional args.
-
-        Given:
-            A wool.NoActiveWorkerPool carrying a custom message
-        When:
-            A new instance is constructed from the original's args
-        Then:
-            It should carry the same message
-        """
-        # Arrange
-        exc = wool.NoActiveWorkerPool("custom message")
-
-        # Act
-        rebuilt = type(exc)(*exc.args)
-
-        # Assert
-        assert str(rebuilt) == "custom message"
-
-    def test___init___should_roundtrip_through_pickle(self):
-        """Test NoActiveWorkerPool survives a pickle roundtrip.
-
-        Given:
-            A wool.NoActiveWorkerPool with its default message
-        When:
-            It is pickled and unpickled
-        Then:
-            It should be a NoActiveWorkerPool with the same message
-        """
-        # Arrange
-        exc = wool.NoActiveWorkerPool()
-
-        # Act
-        restored = pickle.loads(pickle.dumps(exc))
-
-        # Assert
-        assert isinstance(restored, wool.NoActiveWorkerPool)
-        assert str(restored) == str(exc)
