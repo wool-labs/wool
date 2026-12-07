@@ -27,14 +27,16 @@ C = TypeVar("C", bound=Callable[..., Coroutine | AsyncGenerator])
 
 # public
 class NoActiveWorkerPool(WoolError):
-    """Raised when a routine runs with no worker proxy bound in the caller's context.
+    """Raised when a routine finds no worker proxy bound in the caller's context.
 
-    A routine dispatches through the `WorkerProxy` bound in the caller's
-    context, which entering a `wool.WorkerPool` or a `wool.WorkerProxy`
-    provides. Called where none is bound, it has nothing to dispatch
-    through and raises this instead: on ``await`` for a coroutine
-    routine, on first iteration for an async generator routine. Nothing
-    is dispatched. It is raised the same way under ``python -O``.
+    A routine dispatches through the `wool.WorkerProxy` bound in the
+    caller's context, which entering a `wool.WorkerPool` or a
+    `wool.WorkerProxy` provides. Called where none is bound, it has
+    nothing to dispatch through and raises this instead: on ``await`` for
+    a coroutine routine, on first iteration for an async generator
+    routine. Nothing is dispatched, and the check precedes argument
+    serialization, so an unpicklable argument never preempts it. It is
+    raised the same way under ``python -O``.
 
     :param message:
         The error message; the default names the remedy.
@@ -65,6 +67,10 @@ def routine(fn: C) -> C:
     The call site is unchanged by the decorator. A coroutine routine is
     awaited, an async generator routine is iterated, and both cancel
     through the same mechanisms as their undecorated counterparts.
+
+    **Ambient proxy.** A routine that finds no worker proxy bound in the
+    caller's context raises `NoActiveWorkerPool` rather than running in
+    the caller's process; see that exception for when it surfaces.
 
     **Guarantees.** Cancellation crosses the boundary: cancelling the
     awaiting task cancels the routine on the worker, as does ``aclose()``

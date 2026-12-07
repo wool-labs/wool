@@ -51,7 +51,7 @@ asyncio.run(main())
 
 ## Routines
 
-A Wool routine is an async function decorated with `@wool.routine`. When called, the function is serialized and dispatched to a worker in the pool, with the result streamed back to the caller. Invocation is transparent — you call a routine like any async function, with no special method required, and the call dispatches through whichever pool is active in the caller's context. To route one call through a specific pool instead, see [Explicit dispatch](#explicit-dispatch). For coroutines, `routine(args)` returns a coroutine and dispatch occurs on `await`. For async generators, `routine(args)` returns an async generator and dispatch occurs on first iteration.
+A Wool routine is an async function decorated with `@wool.routine`. When called, the function is serialized and dispatched to a worker in the pool, with the result streamed back to the caller. Invocation is transparent — you call a routine like any async function, with no special method required, and the call dispatches through whichever pool is active in the caller's context. To route one call through a specific pool instead, see [Explicit dispatch](#explicit-dispatch). For coroutines, `routine(args)` returns a coroutine and dispatch occurs on `await`. For async generators, `routine(args)` returns an async generator and dispatch occurs on first iteration. If no pool is active at that point, the routine raises `wool.NoActiveWorkerPool`; enter one with `async with wool.WorkerPool(...)` first.
 
 ```python
 @wool.routine
@@ -458,6 +458,7 @@ A dispatch crosses two processes and several stages on each side; failures can o
 
 | Phase | Wool-internal failure → caller sees | User-code failure → caller sees | Load balancer action |
 | ----- | ----------------------------------- | ------------------------------- | -------------------- |
+| Caller-side proxy resolution | n/a | `wool.NoActiveWorkerPool` | None — no worker contacted |
 | Caller-side request encoding | n/a (no transport involved yet) | Original `Exception` (unwrapped) | None — no worker contacted |
 | gRPC handshake | `TransientRpcError` (transient codes), `HandshakeError` (a `TransientRpcError`, on handshake evidence), or `RpcError` (non-transient, incl. `FAILED_PRECONDITION` for version mismatch) | n/a | Skip on transient; skip without eviction and log a rate-limited warning on `HandshakeError`; evict on non-transient |
 | Worker-side request decoding | `Rejected.original` re-raised on the caller (typed) | Strict-mode `wool.ChainSerializationError` re-raised on the caller | None — typed re-raise |
@@ -474,6 +475,10 @@ try:
 except ValueError as e:
     print(f"Task failed: {e}")
 ```
+
+### Caller-side proxy resolution
+
+Before anything is encoded, the routine looks up the `WorkerProxy` bound in the caller's context. Finding none is a user-code bug: the caller gets `wool.NoActiveWorkerPool`, no worker is contacted, and the load balancer takes no action. See `wool.NoActiveWorkerPool` for when the error surfaces and how it orders against argument encoding.
 
 ### Caller-side request encoding
 
