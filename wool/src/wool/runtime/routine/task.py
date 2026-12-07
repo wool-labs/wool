@@ -37,6 +37,8 @@ from wool.runtime.context.runtime import RuntimeContext
 
 Args = Tuple
 Kwargs = Dict
+# Types only the deprecated Task.timeout field; remove it, and the
+# SupportsInt import, together with that field in 0.18.
 Timeout = SupportsInt
 Routine: TypeAlias = Coroutine | AsyncGenerator
 W = TypeVar("W", bound=Routine)
@@ -179,6 +181,10 @@ class Task(Generic[W]):
             raise TypeError(
                 f"proxy must conform to WorkerProxyLike, got {type(self.proxy).__name__}"
             )
+        # stacklevel=3 attributes the warnings to the caller of the
+        # dataclass __init__; construction through a subscripted alias
+        # or dataclasses.replace adds a frame. Accepted for warnings that
+        # live one minor release.
         if self.timeout:
             warnings.warn(
                 "Task.timeout is deprecated and will be removed in 0.18; it is "
