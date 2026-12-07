@@ -2,7 +2,6 @@ import os
 import pathlib
 import re
 
-import toml
 from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 
@@ -68,19 +67,6 @@ class EditableInstallHook(BuildHookInterface):
                     and (src := project / "src" / "wool").exists()
                     and src.is_dir()
                 ):
-                    with (project / "pyproject.toml").open("r") as toml_file:
-                        project_config = toml.load(toml_file)
-                    for plugins in ["wool_cli_plugins"]:
-                        if entry_points := (
-                            project_config.get("project", {})
-                            .get("entry-points", {})
-                            .get(plugins, {})
-                        ):
-                            # Copy entry-points
-                            self.metadata.core.entry_points.setdefault(
-                                plugins, {}
-                            ).update(entry_points)
-
                     targets = []
                     for subpackage in src.iterdir():
                         if (

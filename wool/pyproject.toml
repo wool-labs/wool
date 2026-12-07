@@ -6,7 +6,6 @@ requires = [
     "hatchling",
     "packaging",
     "gitpython",
-    "toml",
     "typing-extensions",
 ]
 
