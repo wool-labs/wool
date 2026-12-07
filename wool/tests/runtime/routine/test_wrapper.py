@@ -421,6 +421,40 @@ async def test_routine_should_close_dispatch_stream_when_coroutine_result_taken(
     assert closed is True
 
 
+@pytest.mark.asyncio
+async def test_routine_should_dispatch_task_without_deprecated_fields(
+    mocker: MockerFixture, mock_proxy_context
+):
+    """Test a routine call builds its Task without deprecated fields.
+
+    Given:
+        A ``@routine``-decorated coroutine and a proxy in context.
+    When:
+        The routine is called under dispatch.
+    Then:
+        It should dispatch a Task whose ``timeout`` is ``0`` and
+        ``exception`` is ``None`` without emitting a DeprecationWarning.
+    """
+
+    # Arrange
+    async def mock_dispatch_stream():
+        yield 8
+
+    mock_proxy_context.dispatch = mocker.AsyncMock(return_value=mock_dispatch_stream())
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+
+        # Act
+        result = await foo(5, 3)
+
+    # Assert
+    assert result == 8
+    task = mock_proxy_context.dispatch.call_args[0][0]
+    assert task.timeout == 0
+    assert task.exception is None
+
+
 @settings(
     max_examples=20,
     deadline=None,
