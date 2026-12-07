@@ -106,7 +106,7 @@ def sample_task(
 
 @pytest.fixture
 def deprecated_task_exception() -> TaskException:
-    """Provides a TaskException, absorbing its deprecation warning."""
+    """Provides a TaskException, asserting its deprecation warning on creation."""
     with pytest.warns(DeprecationWarning, match="TaskException"):
         return TaskException(type="ValueError", traceback=[])
 

@@ -416,7 +416,7 @@ class TestTask:
         Given:
             Any truthy int or float ``timeout``, NaN included.
         When:
-            A :py:class:`Task` is instantiated with it.
+            A `Task` is instantiated with it.
         Then:
             It should emit a DeprecationWarning naming ``Task.timeout``.
         """
@@ -434,7 +434,7 @@ class TestTask:
             An explicit zero ``timeout`` as an int, float, or negative
             float zero.
         When:
-            A :py:class:`Task` is instantiated with it.
+            A `Task` is instantiated with it.
         Then:
             It should emit no DeprecationWarning.
         """
@@ -456,7 +456,7 @@ class TestTask:
         Given:
             A non-``None`` ``exception`` argument.
         When:
-            A :py:class:`Task` is instantiated with it.
+            A `Task` is instantiated with it.
         Then:
             It should emit a DeprecationWarning naming ``exception``.
         """
@@ -474,7 +474,7 @@ class TestTask:
             A non-default value for one deprecated field, ``timeout``
             or ``exception``.
         When:
-            A :py:class:`Task` is instantiated with it directly from
+            A `Task` is instantiated with it directly from
             this module.
         Then:
             It should attribute the DeprecationWarning to the
@@ -513,7 +513,7 @@ class TestTask:
         Given:
             A non-zero ``timeout`` and a non-``None`` ``exception``.
         When:
-            A :py:class:`Task` is instantiated with both.
+            A `Task` is instantiated with both.
         Then:
             It should emit two distinct DeprecationWarnings, one naming
             ``Task.timeout`` and one naming ``Task.exception``.
@@ -541,7 +541,7 @@ class TestTask:
         Given:
             No ``timeout`` or ``exception`` argument.
         When:
-            A :py:class:`Task` is instantiated.
+            A `Task` is instantiated.
         Then:
             It should emit no DeprecationWarning.
         """
@@ -702,7 +702,7 @@ class TestTask:
         """Test __exit__ leaves the deprecated exception field unset.
 
         Given:
-            A :py:class:`Task` context manager.
+            A `Task` context manager.
         When:
             A ``ValueError`` is raised inside the ``with`` block.
         Then:
@@ -733,15 +733,15 @@ class TestTask:
         caller_id,
         tag,
     ):
-        """Test protobuf round-trip preserves all public attributes.
+        """Test protobuf round-trip preserves every transported attribute.
 
         Given:
             A :py:class:`Task` with valid picklable data.
         When:
             ``from_protobuf(to_protobuf(task))`` is called.
         Then:
-            It should produce a deserialized task equal to the
-            original in all public attributes.
+            It should produce a deserialized task whose id, callable,
+            args, kwargs, caller, proxy, and tag match the original.
         """
 
         # Arrange
@@ -1125,9 +1125,10 @@ class TestTask:
             The bytes are parsed and ``from_protobuf`` is called on the
             result.
         Then:
-            It should return a :py:class:`Task` whose ``timeout`` is
-            ``0``, emit no DeprecationWarning, and restore every other
-            field exactly as it would without the timeout.
+            It should return a `Task` whose ``timeout`` is
+            ``0``, emit no DeprecationWarning, and restore the id,
+            callable, args, kwargs, caller, proxy, tag, and runtime
+            context exactly as it would without the timeout.
         """
 
         # Arrange
@@ -1382,7 +1383,7 @@ class TestTask:
         """Test to_protobuf never puts the deprecated timeout on the wire.
 
         Given:
-            A :py:class:`Task` constructed with any non-zero ``timeout``,
+            A `Task` constructed with any non-zero ``timeout``,
             including fractions, negatives, values outside the int32
             range, infinity, and NaN.
         When:
@@ -2800,7 +2801,7 @@ class TestTaskException:
         Given:
             A valid exception type string and traceback lines.
         When:
-            :py:class:`TaskException` is instantiated.
+            `TaskException` is instantiated.
         Then:
             It should emit a DeprecationWarning naming
             ``TaskException``.
@@ -2815,7 +2816,7 @@ class TestTaskException:
         Given:
             Code in this test module that constructs a TaskException.
         When:
-            :py:class:`TaskException` is instantiated.
+            `TaskException` is instantiated.
         Then:
             It should emit a DeprecationWarning whose recorded filename
             is this test module, not the dataclass machinery or wool.
