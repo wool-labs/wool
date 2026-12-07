@@ -1,6 +1,7 @@
 import _thread
 import asyncio
 import pickle
+import warnings
 from typing import AsyncGenerator
 from typing import Callable
 from typing import Coroutine
@@ -318,13 +319,6 @@ async def test_current_task_should_track_caller_when_variable_nesting_depth(
     assert current_task() is None
 
 
-class _Outer:
-    """Holds a nested exception class whose qualified name differs from its name."""
-
-    class Inner(Exception):
-        pass
-
-
 class TestTask:
     """Tests for :py:class:`Task`."""
 
@@ -403,6 +397,81 @@ class TestTask:
         assert task.runtime_context is not None
         with task.runtime_context:
             assert dispatch_timeout.get() == 1.25
+
+    def test___post_init___should_warn_when_timeout_given(self, sample_async_callable):
+        """Test post-init flags the deprecated timeout field.
+
+        Given:
+            A non-zero ``timeout`` argument.
+        When:
+            A :py:class:`Task` is instantiated with it.
+        Then:
+            It should emit a DeprecationWarning naming ``timeout``.
+        """
+        # Act & assert
+        with pytest.warns(DeprecationWarning, match="timeout"):
+            Task(
+                id=uuid4(),
+                callable=sample_async_callable,
+                args=(),
+                kwargs={},
+                proxy=_PicklableProxy(),
+                timeout=30,
+            )
+
+    def test___post_init___should_warn_when_exception_given(self, sample_async_callable):
+        """Test post-init flags the deprecated exception field.
+
+        Given:
+            A non-``None`` ``exception`` argument.
+        When:
+            A :py:class:`Task` is instantiated with it.
+        Then:
+            It should emit a DeprecationWarning naming ``exception``.
+        """
+        # Arrange
+        with pytest.warns(DeprecationWarning):
+            exception = TaskException("ValueError", traceback=[])
+
+        # Act & assert
+        with pytest.warns(DeprecationWarning, match="exception"):
+            Task(
+                id=uuid4(),
+                callable=sample_async_callable,
+                args=(),
+                kwargs={},
+                proxy=_PicklableProxy(),
+                exception=exception,
+            )
+
+    def test___post_init___should_not_warn_when_deprecated_fields_default(
+        self, sample_async_callable
+    ):
+        """Test post-init stays silent when deprecated fields are unset.
+
+        Given:
+            No ``timeout`` or ``exception`` argument.
+        When:
+            A :py:class:`Task` is instantiated.
+        Then:
+            It should emit no DeprecationWarning.
+        """
+        # Arrange
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+
+            # Act
+            task = Task(
+                id=uuid4(),
+                callable=sample_async_callable,
+                args=(),
+                kwargs={},
+                proxy=_PicklableProxy(),
+            )
+
+        # Assert
+        assert task.timeout == 0
+        assert task.exception is None
 
     @pytest.mark.asyncio
     async def test___enter___should_bind_current_task_when_coroutine_callable(
@@ -518,101 +587,36 @@ class TestTask:
         assert result is False
 
     @pytest.mark.asyncio
-    async def test___exit___should_capture_exception_when_value_error(self, sample_task):
-        """Test __exit__ captures ValueError as TaskException.
+    async def test___exit___should_propagate_exception_when_body_raises(
+        self, sample_task
+    ):
+        """Test __exit__ propagates an exception without recording it.
 
         Given:
             A :py:class:`Task` context manager.
         When:
             A ``ValueError`` is raised inside the ``with`` block.
         Then:
-            It should attach a :py:class:`TaskException` to the
-            task and propagate the exception.
+            It should propagate the exception unchanged and leave
+            ``task.exception`` as ``None``.
         """
         # Arrange
         task = sample_task()
-
-        # Act & assert
-        async def run_with_exception():
-            with pytest.raises(ValueError, match="test error"):
-                with task:
-                    await asyncio.sleep(0)
-                    raise ValueError("test error")
-
-        await run_with_exception()
-
-        # Assert that exception was captured
-        assert task.exception is not None
-        assert task.exception.type == "ValueError"
-        assert any("test error" in line for line in task.exception.traceback)
-
-    @pytest.mark.asyncio
-    async def test___exit___should_capture_exception_when_runtime_error(
-        self, sample_task
-    ):
-        """Test __exit__ captures RuntimeError as TaskException.
-
-        Given:
-            A :py:class:`Task` context manager.
-        When:
-            A ``RuntimeError`` is raised inside the ``with``
-            block.
-        Then:
-            It should attach a :py:class:`TaskException` with the
-            correct type and propagate the exception.
-        """
-        # Arrange
-        task = sample_task()
+        error = ValueError("test error")
 
         # Act
-        async def run_with_exception():
-            with pytest.raises(RuntimeError, match="runtime error"):
-                with task:
-                    await asyncio.sleep(0)
-                    raise RuntimeError("runtime error")
-
-        await run_with_exception()
+        with pytest.raises(ValueError) as exc_info:
+            with task:
+                await asyncio.sleep(0)
+                raise error
 
         # Assert
-        assert task.exception is not None
-        assert task.exception.type == "RuntimeError"
-        assert any("runtime error" in line for line in task.exception.traceback)
-
-    @pytest.mark.asyncio
-    async def test___exit___should_record_the_qualified_name_when_exception_class_is_nested(  # noqa: E501
-        self, sample_task
-    ):
-        """Test __exit__ records the exception class's qualified name.
-
-        Given:
-            A :py:class:`Task` context manager and an exception class
-            defined inside another class.
-        When:
-            That exception is raised inside the ``with`` block.
-        Then:
-            It should attach a :py:class:`TaskException` whose type is
-            the class's qualified name, not its bare name.
-        """
-        # Arrange
-        task = sample_task()
-
-        # Act
-        async def run_with_exception():
-            with pytest.raises(_Outer.Inner):
-                with task:
-                    await asyncio.sleep(0)
-                    raise _Outer.Inner("nested error")
-
-        await run_with_exception()
-
-        # Assert
-        assert task.exception is not None
-        assert task.exception.type == "_Outer.Inner"
+        assert exc_info.value is error
+        assert task.exception is None
 
     @settings(max_examples=50, deadline=None)
     @given(
         task_id=st.uuids(),
-        timeout=st.integers(min_value=0, max_value=3600),
         caller_id=st.one_of(st.none(), st.uuids()),
         tag=st.one_of(st.none(), st.text(min_size=1, max_size=100)),
     )
@@ -620,7 +624,6 @@ class TestTask:
     async def test_to_protobuf_should_preserve_all_attributes_when_round_tripped(
         self,
         task_id,
-        timeout,
         caller_id,
         tag,
     ):
@@ -649,7 +652,6 @@ class TestTask:
             args=args,
             kwargs=kwargs,
             proxy=proxy,
-            timeout=timeout,
             caller=caller_id,
             tag=tag,
         )
@@ -666,7 +668,6 @@ class TestTask:
         assert deserialized_task.kwargs == original_task.kwargs
         assert deserialized_task.caller == original_task.caller
         assert deserialized_task.proxy.id == original_task.proxy.id
-        assert deserialized_task.timeout == original_task.timeout
         assert deserialized_task.tag == original_task.tag
 
     def test_to_protobuf_should_produce_distinct_objects_when_round_tripped(self):
@@ -818,7 +819,6 @@ class TestTask:
             kwargs={"key": "value"},
             proxy=picklable_proxy,
             caller=uuid4(),
-            timeout=30,
             tag="test_tag",
         )
 
@@ -947,7 +947,6 @@ class TestTask:
             caller=str(caller_id),
             proxy=cloudpickle.dumps(picklable_proxy),
             proxy_id=str(picklable_proxy.id),
-            timeout=30,
             tag="test_tag",
         )
 
@@ -962,7 +961,6 @@ class TestTask:
         assert task.kwargs == kwargs
         assert task.caller == caller_id
         assert task.proxy.id == picklable_proxy.id
-        assert task.timeout == 30
         assert task.tag == "test_tag"
 
     @pytest.mark.asyncio
@@ -992,7 +990,6 @@ class TestTask:
             caller="",
             proxy=cloudpickle.dumps(picklable_proxy),
             proxy_id=str(picklable_proxy.id),
-            timeout=0,
             tag="",
         )
 
@@ -1004,6 +1001,40 @@ class TestTask:
         assert task.caller is None
         assert task.timeout == 0
         assert task.tag is None
+
+    def test_from_protobuf_should_ignore_wire_timeout(
+        self, sample_async_callable, picklable_proxy
+    ):
+        """Test from_protobuf ignores a timeout set on the wire.
+
+        Given:
+            A protobuf Task message carrying a non-zero ``timeout``,
+            as a peer running an older version might send.
+        When:
+            ``from_protobuf`` is called.
+        Then:
+            It should return a :py:class:`Task` whose ``timeout`` is
+            ``0`` without emitting a DeprecationWarning.
+        """
+        # Arrange
+        task_msg = protocol.Task(
+            version=protocol.__version__,
+            id=str(uuid4()),
+            callable=cloudpickle.dumps(sample_async_callable),
+            args=cloudpickle.dumps(()),
+            kwargs=cloudpickle.dumps({}),
+            proxy=cloudpickle.dumps(picklable_proxy),
+            proxy_id=str(picklable_proxy.id),
+            timeout=30,
+        )
+
+        # Act
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            task = Task.from_protobuf(task_msg)
+
+        # Assert
+        assert task.timeout == 0
 
     @pytest.mark.asyncio
     async def test_from_protobuf_should_read_runtime_context(
@@ -1031,7 +1062,6 @@ class TestTask:
             caller="",
             proxy=cloudpickle.dumps(picklable_proxy),
             proxy_id=str(picklable_proxy.id),
-            timeout=0,
             tag="",
             runtime_context=protocol.RuntimeContext(dispatch_timeout=12.5),
         )
@@ -1147,7 +1177,6 @@ class TestTask:
             kwargs={"key": "value"},
             proxy=picklable_proxy,
             caller=caller_id,
-            timeout=30,
             tag="test_tag",
         )
 
@@ -1166,7 +1195,6 @@ class TestTask:
         deserialized_proxy = cloudpickle.loads(task_msg.proxy)
         assert deserialized_proxy.id == task.proxy.id
         assert task_msg.proxy_id == str(task.proxy.id)
-        assert task_msg.timeout == 30
         assert task_msg.tag == "test_tag"
 
     def test_to_protobuf_should_serialize_defaults_when_optionals_none(
@@ -1181,7 +1209,7 @@ class TestTask:
             ``to_protobuf()`` is called.
         Then:
             It should return a protobuf Task with empty strings
-            and ``0`` for optional fields.
+            for optional fields.
         """
         # Arrange
         task = Task(
@@ -1191,7 +1219,6 @@ class TestTask:
             kwargs={},
             proxy=picklable_proxy,
             caller=None,
-            timeout=0,
             tag=None,
         )
 
@@ -1200,8 +1227,37 @@ class TestTask:
 
         # Assert
         assert task_msg.caller == ""
-        assert task_msg.timeout == 0
         assert task_msg.tag == ""
+
+    def test_to_protobuf_should_omit_timeout_when_timeout_given(
+        self, sample_async_callable, picklable_proxy
+    ):
+        """Test to_protobuf leaves the deprecated timeout off the wire.
+
+        Given:
+            A :py:class:`Task` constructed with a non-zero ``timeout``.
+        When:
+            ``to_protobuf()`` is called.
+        Then:
+            It should return a protobuf Task whose ``timeout`` is
+            ``0``.
+        """
+        # Arrange
+        with pytest.warns(DeprecationWarning):
+            task = Task(
+                id=uuid4(),
+                callable=sample_async_callable,
+                args=(),
+                kwargs={},
+                proxy=picklable_proxy,
+                timeout=2.7,
+            )
+
+        # Act
+        task_msg = task.to_protobuf()
+
+        # Assert
+        assert task_msg.timeout == 0
 
     def test_to_protobuf_should_include_version(
         self, sample_async_callable, picklable_proxy
@@ -1264,7 +1320,6 @@ class TestTask:
             caller="",
             proxy=cloudpickle.dumps(proxy),
             proxy_id=str(proxy.id),
-            timeout=0,
             tag="",
         )
 
@@ -1712,7 +1767,6 @@ class TestTask:
             caller="",
             proxy=cloudpickle.dumps(picklable_proxy),
             proxy_id=str(picklable_proxy.id),
-            timeout=0,
             tag="",
         )
 
@@ -1746,7 +1800,6 @@ class TestTask:
             caller="",
             proxy=cloudpickle.dumps(picklable_proxy),
             proxy_id=str(picklable_proxy.id),
-            timeout=0,
             tag="",
         )
 
@@ -2545,11 +2598,27 @@ class TestTaskException:
         traceback_lines = ["line1", "line2", "line3"]
 
         # Act
-        exception = TaskException(
-            type=exception_type,
-            traceback=traceback_lines,
-        )
+        with pytest.warns(DeprecationWarning):
+            exception = TaskException(
+                type=exception_type,
+                traceback=traceback_lines,
+            )
 
         # Assert
         assert exception.type == exception_type
         assert exception.traceback == traceback_lines
+
+    def test___init___should_warn_deprecated(self):
+        """Test TaskException flags itself as deprecated.
+
+        Given:
+            A valid exception type string and traceback lines.
+        When:
+            :py:class:`TaskException` is instantiated.
+        Then:
+            It should emit a DeprecationWarning naming
+            ``TaskException``.
+        """
+        # Act & assert
+        with pytest.warns(DeprecationWarning, match="TaskException"):
+            TaskException(type="ValueError", traceback=[])

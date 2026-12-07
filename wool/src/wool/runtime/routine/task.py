@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
-import traceback
+import warnings
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextlib import contextmanager
@@ -116,11 +116,22 @@ class Task(Generic[W]):
         Proxy object for task dispatch and routing (satisfies
         :class:`WorkerProxyLike`).
     :param timeout:
-        Task timeout in seconds (0 means no timeout).
+        Inert. Nothing enforces it and it is not sent to the worker;
+        bound a dispatch with ``wool.RuntimeContext(dispatch_timeout=...)``
+        instead. Passing a non-zero value emits a `DeprecationWarning`.
+
+        .. deprecated:: 0.17.1
+           Will be removed in 0.18.
     :param caller:
         UUID of the calling task if this is a nested task.
     :param exception:
-        Exception information if task execution failed.
+        Inert. The runtime never populates it on either side; a
+        routine's failure reaches the caller as the original
+        exception, re-raised. Passing a value emits a
+        `DeprecationWarning`.
+
+        .. deprecated:: 0.17.1
+           Will be removed in 0.18.
     :param tag:
         Descriptive label identifying the routine's definition site,
         formatted as ``module.qualname:lineno`` by the ``@routine``
@@ -154,15 +165,32 @@ class Task(Generic[W]):
 
     def __post_init__(self):
         """Validate the proxy, capture the calling task's id, and seed
-        a :class:`RuntimeContext` if one was not supplied.
+        a `RuntimeContext` if one was not supplied.
 
         The runtime-context seed lets a Task built outside an active
-        :class:`RuntimeContext` scope still ship the wire defaults
-        when it dispatches.
+        `RuntimeContext` scope still ship the wire defaults when it
+        dispatches. A non-default ``timeout`` or ``exception`` emits
+        a `DeprecationWarning`.
         """
         if not isinstance(self.proxy, WorkerProxyLike):
             raise TypeError(
                 f"proxy must conform to WorkerProxyLike, got {type(self.proxy).__name__}"
+            )
+        if self.timeout:
+            warnings.warn(
+                "Task.timeout is deprecated and will be removed in 0.18; it is "
+                "neither sent to the worker nor enforced. Use "
+                "wool.RuntimeContext(dispatch_timeout=...) to bound a dispatch.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+        if self.exception is not None:
+            warnings.warn(
+                "Task.exception is deprecated and will be removed in 0.18; the "
+                "runtime never populates it. A routine's failure reaches the "
+                "caller as the original exception, re-raised.",
+                DeprecationWarning,
+                stacklevel=3,
             )
         # Auto-capture the calling task's id only when ``caller`` was
         # not supplied explicitly — match the ``runtime_context`` seed
@@ -178,8 +206,7 @@ class Task(Generic[W]):
         """Enter the task context.
 
         Bind this task to the current context. On exit, re-binds
-        the calling task and records any propagating exception
-        on :attr:`exception` for wire transport.
+        the calling task.
 
         :raises RuntimeError:
             If the instance is already inside a ``with`` block
@@ -203,11 +230,10 @@ class Task(Generic[W]):
         exception_value: BaseException | None,
         exception_traceback: TracebackType | None,
     ):
-        """Exit the task context and capture exception state.
+        """Exit the task context.
 
-        Re-binds the calling task, if any, to the current context
-        and records any propagating exception on :attr:`exception`
-        for wire transport.
+        Re-binds the calling task, if any, to the current context.
+        A propagating exception is neither suppressed nor recorded.
 
         :param exception_type:
             Type of exception that occurred, if any.
@@ -219,17 +245,6 @@ class Task(Generic[W]):
             False to allow exceptions to propagate.
         """
         logging.debug(f"Exiting {self.__class__.__name__} with ID {self.id}")
-        if exception_value is not None:
-            self.exception = TaskException(
-                type(exception_value).__qualname__,
-                traceback=[
-                    y
-                    for x in traceback.format_exception(
-                        exception_type, exception_value, exception_traceback
-                    )
-                    for y in x.split("\n")
-                ],
-            )
         # Guard against __exit__ invoked without a preceding
         # successful __enter__. ``_task_token`` is ``None`` until
         # __enter__ runs; without this guard, ``_current_task.reset(None)``
@@ -272,7 +287,6 @@ class Task(Generic[W]):
             kwargs=loads(task.kwargs),
             caller=UUID(task.caller) if task.caller else None,
             proxy=loads(task.proxy),
-            timeout=task.timeout if task.timeout else 0,
             tag=task.tag if task.tag else None,
             runtime_context=runtime_context,
         )
@@ -296,7 +310,6 @@ class Task(Generic[W]):
             caller=str(self.caller) if self.caller else "",
             proxy=dumps(self.proxy),
             proxy_id=str(self.proxy.id),
-            timeout=int(self.timeout) if self.timeout else 0,
             tag=self.tag if self.tag else "",
             runtime_context=(
                 self.runtime_context.to_protobuf() if self.runtime_context else None
@@ -307,11 +320,15 @@ class Task(Generic[W]):
 # public
 @dataclass
 class TaskException:
-    """Represents an exception that occurred during distributed task execution.
+    """Describe an exception by class name and formatted traceback.
 
-    Captures exception information from remote task execution for proper
-    error reporting and debugging. The exception details are serialized
-    and transmitted back to the calling context.
+    The runtime no longer produces or transports this record: a
+    routine's failure reaches the caller as the original exception,
+    re-raised with its type and traceback. Instantiating it emits a
+    `DeprecationWarning`.
+
+    .. deprecated:: 0.17.1
+       Will be removed in 0.18.
 
     :param type:
         Qualified name of the exception class.
@@ -321,6 +338,15 @@ class TaskException:
 
     type: str
     traceback: list[str]
+
+    def __post_init__(self):
+        warnings.warn(
+            "TaskException is deprecated and will be removed in 0.18; a "
+            "routine's failure reaches the caller as the original exception, "
+            "re-raised.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
 
 
 _current_task: ContextVar[Task | None] = ContextVar("_current_task", default=None)
