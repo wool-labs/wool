@@ -406,17 +406,15 @@ class TestTask:
     )
     @given(
         timeout=st.one_of(
-            st.integers().filter(lambda x: x != 0),
-            st.floats(allow_nan=False).filter(lambda x: x != 0),
+            st.integers().filter(bool),
+            st.floats().filter(bool),
         )
     )
-    def test___post_init___should_warn_when_timeout_nonzero(
-        self, sample_async_callable, timeout
-    ):
+    def test___post_init___should_warn_when_timeout_nonzero(self, sample_task, timeout):
         """Test any non-zero timeout is flagged as deprecated.
 
         Given:
-            Any non-zero int or non-NaN float ``timeout``.
+            Any truthy int or float ``timeout``, NaN included.
         When:
             A :py:class:`Task` is instantiated with it.
         Then:
@@ -424,18 +422,11 @@ class TestTask:
         """
         # Act & assert
         with pytest.warns(DeprecationWarning, match="Task.timeout"):
-            Task(
-                id=uuid4(),
-                callable=sample_async_callable,
-                args=(),
-                kwargs={},
-                proxy=_PicklableProxy(),
-                timeout=timeout,
-            )
+            sample_task(timeout=timeout)
 
     @pytest.mark.parametrize("timeout", [0, 0.0, -0.0])
     def test___post_init___should_not_warn_when_timeout_explicitly_zero(
-        self, sample_async_callable, timeout
+        self, sample_task, timeout
     ):
         """Test an explicit zero timeout is not flagged.
 
@@ -452,19 +443,14 @@ class TestTask:
             warnings.simplefilter("error", DeprecationWarning)
 
             # Act
-            task = Task(
-                id=uuid4(),
-                callable=sample_async_callable,
-                args=(),
-                kwargs={},
-                proxy=_PicklableProxy(),
-                timeout=timeout,
-            )
+            task = sample_task(timeout=timeout)
 
         # Assert
         assert task.timeout == 0
 
-    def test___post_init___should_warn_when_exception_given(self, sample_async_callable):
+    def test___post_init___should_warn_when_exception_given(
+        self, sample_task, deprecated_task_exception
+    ):
         """Test post-init flags the deprecated exception field.
 
         Given:
@@ -474,24 +460,13 @@ class TestTask:
         Then:
             It should emit a DeprecationWarning naming ``exception``.
         """
-        # Arrange
-        with pytest.warns(DeprecationWarning):
-            exception = TaskException("ValueError", traceback=[])
-
         # Act & assert
         with pytest.warns(DeprecationWarning, match="Task.exception"):
-            Task(
-                id=uuid4(),
-                callable=sample_async_callable,
-                args=(),
-                kwargs={},
-                proxy=_PicklableProxy(),
-                exception=exception,
-            )
+            sample_task(exception=deprecated_task_exception)
 
     @pytest.mark.parametrize("field", ["timeout", "exception"])
     def test___post_init___should_attribute_warning_to_caller_when_deprecated_field_given(  # noqa: E501
-        self, sample_async_callable, field
+        self, sample_async_callable, request, field
     ):
         """Test a deprecated-field warning points at the caller.
 
@@ -499,7 +474,8 @@ class TestTask:
             A non-default value for one deprecated field, ``timeout``
             or ``exception``.
         When:
-            A :py:class:`Task` is instantiated with it.
+            A :py:class:`Task` is instantiated with it directly from
+            this module.
         Then:
             It should attribute the DeprecationWarning to the
             instantiating frame rather than to the task module or a
@@ -509,8 +485,7 @@ class TestTask:
         if field == "timeout":
             kwargs = {"timeout": 30}
         else:
-            with pytest.warns(DeprecationWarning):
-                kwargs = {"exception": TaskException("ValueError", traceback=[])}
+            kwargs = {"exception": request.getfixturevalue("deprecated_task_exception")}
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", DeprecationWarning)
@@ -526,13 +501,12 @@ class TestTask:
             )
 
         # Assert
-        deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
-        assert len(deprecations) == 1
-        assert f"Task.{field}" in str(deprecations[0].message)
-        assert deprecations[0].filename == __file__
+        assert [
+            w.filename for w in caught if issubclass(w.category, DeprecationWarning)
+        ] == [__file__]
 
     def test___post_init___should_warn_twice_when_timeout_and_exception_given(
-        self, sample_async_callable
+        self, sample_task, deprecated_task_exception
     ):
         """Test both deprecated fields are flagged independently.
 
@@ -545,22 +519,11 @@ class TestTask:
             ``Task.timeout`` and one naming ``Task.exception``.
         """
         # Arrange
-        with pytest.warns(DeprecationWarning):
-            exception = TaskException("ValueError", traceback=[])
-
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", DeprecationWarning)
 
             # Act
-            Task(
-                id=uuid4(),
-                callable=sample_async_callable,
-                args=(),
-                kwargs={},
-                proxy=_PicklableProxy(),
-                timeout=30,
-                exception=exception,
-            )
+            sample_task(timeout=30, exception=deprecated_task_exception)
 
         # Assert
         messages = [
@@ -571,7 +534,7 @@ class TestTask:
         assert sum("Task.exception" in m for m in messages) == 1
 
     def test___post_init___should_not_warn_when_deprecated_fields_default(
-        self, sample_async_callable
+        self, sample_task
     ):
         """Test post-init stays silent when deprecated fields are unset.
 
@@ -587,13 +550,7 @@ class TestTask:
             warnings.simplefilter("error", DeprecationWarning)
 
             # Act
-            task = Task(
-                id=uuid4(),
-                callable=sample_async_callable,
-                args=(),
-                kwargs={},
-                proxy=_PicklableProxy(),
-            )
+            task = sample_task()
 
         # Assert
         assert task.timeout == 0
@@ -2843,9 +2800,14 @@ class TestTaskException:
             It should emit a DeprecationWarning whose recorded filename
             is this test module, not the dataclass machinery or wool.
         """
-        # Act
-        with pytest.warns(DeprecationWarning, match="TaskException") as record:
+        # Arrange
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+
+            # Act
             TaskException(type="ValueError", traceback=[])
 
         # Assert
-        assert [w.filename for w in record] == [__file__]
+        assert [
+            w.filename for w in caught if issubclass(w.category, DeprecationWarning)
+        ] == [__file__]
