@@ -45,8 +45,10 @@ Instance, class, and static methods are all supported. Decorator order does not 
 
 Tasks are serialized to protobuf for gRPC transmission (`to_protobuf` / `from_protobuf`) using `cloudpickle` for the callable and its arguments.
 
-## Task exceptions
+## Routine exceptions
 
-When a routine raises on the worker, the original exception is serialized and shipped back on the dispatch stream's terminal `Response.exception` frame. The caller re-raises it with its original type and traceback, so for an `Exception` subclass or `asyncio.CancelledError` an `except` clause around the routine call matches as it would for a local call. Other payloads arrive differently; see [Caller-side response decoding](../../../../README.md#caller-side-response-decoding) in the top-level README, and [Exception flow](../worker/README.md#exception-flow) in the worker README for the worker-side failure channels.
+An exception raised in a routine is re-raised at the call site; the `wool.routine` docstring states the guarantee. See [Routine execution](../../../../README.md#routine-execution) in the top-level README for how the exception crosses the wire, including the serialization fallbacks, [Caller-side response decoding](../../../../README.md#caller-side-response-decoding) for payloads that arrive differently, and [Exception flow](../worker/README.md#exception-flow) in the worker README for the worker-side failure channels.
 
-`Task.timeout`, `Task.exception`, and `TaskException` are deprecated as of 0.17.1 and will be removed in 0.18; the `Task` and `TaskException` docstrings say when each emits a `DeprecationWarning`. The runtime has no per-task execution timeout: to bound a routine's run time, wrap the call in `asyncio.timeout(...)` (see [Cancellation](../../../../README.md#cancellation) for what expiry does on the worker). `wool.RuntimeContext(dispatch_timeout=...)` bounds only worker acquisition and acknowledgment, not execution.
+## Deprecated fields
+
+`Task.timeout`, `Task.exception`, and `TaskException` are deprecated as of 0.17.1 and will be removed in 0.18. The `Task` and `TaskException` docstrings say what replaces each and when each emits a `DeprecationWarning`. `wool.RuntimeContext(dispatch_timeout=...)` is not a replacement for `Task.timeout`: it does not bound execution (see `WorkerConnection.dispatch` for what it bounds).

@@ -119,30 +119,31 @@ class Task(Generic[W]):
         Proxy object for task dispatch and routing (satisfies
         `WorkerProxyLike`).
     :param timeout:
-        Inert. Nothing enforces it and it is not sent to the worker;
-        the runtime has no per-task execution timeout. To bound a
-        routine's run time, wrap the call in `asyncio.timeout`; see
-        `wool.routine` for how cancellation reaches the worker.
-        Passing a truthy value emits a `DeprecationWarning`; reading
-        or assigning the field does not.
+        Inert. Nothing enforces it; the runtime has no per-task
+        execution timeout. To bound a routine's run time, wrap the
+        call in `asyncio.timeout`; see `wool.routine` for how
+        cancellation reaches the worker. Passing a truthy value emits
+        a `DeprecationWarning`; reading or assigning the field does
+        not.
 
         .. deprecated:: 0.17.1
            Will be removed in 0.18.
     :param caller:
         UUID of the calling task if this is a nested task.
     :param exception:
-        Inert. The runtime never populates it on either side; a
-        routine's failure reaches the caller as the original
-        exception, re-raised. Passing a value other than ``None``
-        emits a `DeprecationWarning`; reading or assigning the field
-        does not.
+        Inert. The runtime never populates it on either side; see
+        `wool.routine` for how a routine's failure reaches the
+        caller. Passing a value other than ``None`` emits a
+        `DeprecationWarning`; reading or assigning the field does not.
 
         .. deprecated:: 0.17.1
            Will be removed in 0.18.
     :param tag:
         Descriptive label identifying the routine's definition site,
         formatted as ``module.qualname:lineno`` by the ``@routine``
-        wrapper. Every call of one routine carries the same tag.
+        wrapper, where ``lineno`` is the first line of the definition,
+        decorators included, or ``0`` when the source is unavailable.
+        Every call of one routine carries the same tag.
     :param runtime_context:
         The active `RuntimeContext` captured at construction
         time by `__post_init__` if not supplied. Ships
@@ -162,7 +163,7 @@ class Task(Generic[W]):
     tag: str | None = None
     runtime_context: RuntimeContext | None = None
     # Declare the single-entry guard slot at class scope, matching
-    # :class:`RuntimeContext._dispatch_timeout_token`'s precedent.
+    # `RuntimeContext._dispatch_timeout_token`'s precedent.
     # ``init=False`` keeps the constructor surface unchanged; ``repr=False``
     # / ``compare=False`` keep the field out of repr() and equality so
     # internal lifecycle state doesn't leak into either.
@@ -202,8 +203,8 @@ class Task(Generic[W]):
         if self.exception is not None:
             warnings.warn(
                 "Task.exception is deprecated and will be removed in 0.18; the "
-                "runtime never populates it. A routine's failure reaches the "
-                "caller as the original exception, re-raised.",
+                "runtime never populates it. A routine's failure is re-raised "
+                "at the call site; see wool.routine.",
                 DeprecationWarning,
                 stacklevel=3,
             )
@@ -220,8 +221,7 @@ class Task(Generic[W]):
     def __enter__(self) -> Task:
         """Enter the task context.
 
-        Bind this task to the current context. On exit, re-binds
-        the calling task.
+        Bind this task to the current context.
 
         :raises RuntimeError:
             If the instance is already inside a ``with`` block
@@ -287,10 +287,9 @@ class Task(Generic[W]):
         :param task:
             A `protocol.Task` message.
         :returns:
-            A `Task` instance with every field restored except
-            the deprecated ``timeout`` and ``exception``, which take
-            their defaults; a ``timeout`` sent by an older peer is
-            ignored.
+            A `Task` carrying the message's fields. The deprecated
+            ``timeout`` and ``exception`` take their defaults; a
+            ``timeout`` sent by an older peer is ignored.
         """
         loads = cloudpickle.loads
         runtime_context = (
@@ -313,8 +312,8 @@ class Task(Generic[W]):
         """Serialize this Task to a protobuf message.
 
         The callable, arguments, and proxy are serialized with
-        `wool.__serializer__`. The deprecated ``timeout`` and
-        ``exception`` fields are not written.
+        `wool.__serializer__`. The deprecated ``timeout`` field is not
+        written.
 
         :returns:
             A `protocol.Task` message.
@@ -339,17 +338,16 @@ class Task(Generic[W]):
 # public
 @deprecated(
     "TaskException is deprecated and will be removed in 0.18; a routine's "
-    "failure reaches the caller as the original exception, re-raised."
+    "failure is re-raised at the call site; see wool.routine."
 )
 @dataclass
 class TaskException:
     """Describe an exception by class name and formatted traceback.
 
-    The runtime neither produces nor transports this record: a
-    routine's failure reaches the caller as the original exception,
-    re-raised with its type and traceback. Constructing or
-    subclassing it emits a `DeprecationWarning`, as do copying it and
-    unpickling it with pickle protocol 2 or later.
+    The runtime neither produces nor transports this record; see
+    `wool.routine` for how a routine's failure reaches the caller.
+    Constructing or subclassing it emits a `DeprecationWarning`, as
+    do copying it and unpickling it with pickle protocol 2 or later.
 
     .. deprecated:: 0.17.1
        Will be removed in 0.18.
