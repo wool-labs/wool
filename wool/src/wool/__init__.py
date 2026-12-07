@@ -49,6 +49,7 @@ from wool.runtime.resourcepool import ResourcePool
 from wool.runtime.routine.task import Task
 from wool.runtime.routine.task import TaskException
 from wool.runtime.routine.task import current_task
+from wool.runtime.routine.wrapper import NoActiveWorkerPool
 from wool.runtime.routine.wrapper import routine
 from wool.runtime.serializer import CloudpickleSerializer
 from wool.runtime.serializer import Serializer
@@ -158,6 +159,7 @@ __all__ = [
     "LocalDiscovery",
     "LocalWorker",
     "LoopbackAdvertisementWarning",
+    "NoActiveWorkerPool",
     "NoWorkersAvailable",
     "PredicateFunction",
     "Refreshing",

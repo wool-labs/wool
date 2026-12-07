@@ -14,6 +14,7 @@ from typing import cast
 from uuid import uuid4
 
 import wool
+from wool.exceptions import WoolError
 from wool.runtime.context.runtime import dispatch_timeout
 from wool.runtime.routine.task import Task
 from wool.runtime.routine.task import do_dispatch
@@ -22,6 +23,32 @@ if TYPE_CHECKING:
     from wool.runtime.worker.proxy import WorkerProxy
 
 C = TypeVar("C", bound=Callable[..., Coroutine | AsyncGenerator])
+
+
+# public
+class NoActiveWorkerPool(WoolError):
+    """Raised when a routine runs with no worker proxy bound in the caller's context.
+
+    A routine dispatches through the `WorkerProxy` bound in the caller's
+    context, which entering a `wool.WorkerPool` or a `wool.WorkerProxy`
+    provides. Called where none is bound, it has nothing to dispatch
+    through and raises this instead: on ``await`` for a coroutine
+    routine, on first iteration for an async generator routine. Nothing
+    is dispatched. It is raised the same way under ``python -O``.
+
+    :param message:
+        The error message; the default names the remedy.
+    """
+
+    def __init__(
+        self,
+        message: str = (
+            "No worker pool is active in the calling context; call routines "
+            "inside an `async with wool.WorkerPool(...)` or "
+            "`async with wool.WorkerProxy(...)` block"
+        ),
+    ) -> None:
+        super().__init__(message)
 
 
 # public
@@ -250,8 +277,7 @@ def routine(fn: C) -> C:
         @wraps(fn)
         async def async_generator_wrapper(*args, **kwargs):
             if do_dispatch():
-                proxy = wool.__proxy__.get()
-                assert proxy
+                proxy = _ambient_proxy()
                 stream = await _dispatch(
                     proxy,
                     async_generator_wrapper.__module__,
@@ -300,8 +326,7 @@ def routine(fn: C) -> C:
         @wraps(fn)
         async def coroutine_wrapper(*args, **kwargs):
             if do_dispatch():
-                proxy = wool.__proxy__.get()
-                assert proxy
+                proxy = _ambient_proxy()
                 return await _dispatch_coroutine(
                     proxy,
                     coroutine_wrapper.__module__,
@@ -381,6 +406,18 @@ def dispatch_through(proxy: WorkerProxy, routine: Callable, /, *args, **kwargs):
         *args,
         **kwargs,
     )
+
+
+def _ambient_proxy() -> WorkerProxy:
+    """Return the proxy bound in the caller's context.
+
+    :raises NoActiveWorkerPool:
+        If no proxy is bound.
+    """
+    proxy = wool.__proxy__.get()
+    if proxy is None:
+        raise NoActiveWorkerPool
+    return proxy
 
 
 async def _dispatch_coroutine(

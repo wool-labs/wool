@@ -64,6 +64,7 @@ def test_public_api_completeness_should_match_expected_surface():
         "LoadBalancerContextLike",
         "LoadBalancerContextView",
         "LoadBalancerLike",
+        "NoActiveWorkerPool",
         "NoWorkersAvailable",
         "RoundRobinLoadBalancer",
         "Task",
