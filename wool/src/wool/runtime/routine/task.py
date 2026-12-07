@@ -117,8 +117,10 @@ class Task(Generic[W]):
         :class:`WorkerProxyLike`).
     :param timeout:
         Inert. Nothing enforces it and it is not sent to the worker;
-        bound a dispatch with ``wool.RuntimeContext(dispatch_timeout=...)``
-        instead. Passing a non-zero value emits a `DeprecationWarning`.
+        the runtime has no per-task execution timeout. To bound a
+        routine's run time, wrap the call in `asyncio.timeout`, which
+        cancels the routine on the worker when it expires. Passing a
+        non-zero value emits a `DeprecationWarning`.
 
         .. deprecated:: 0.17.1
            Will be removed in 0.18.
@@ -179,8 +181,9 @@ class Task(Generic[W]):
         if self.timeout:
             warnings.warn(
                 "Task.timeout is deprecated and will be removed in 0.18; it is "
-                "neither sent to the worker nor enforced. Use "
-                "wool.RuntimeContext(dispatch_timeout=...) to bound a dispatch.",
+                "neither sent to the worker nor enforced, and the runtime has "
+                "no per-task execution timeout. Wrap the routine call in "
+                "asyncio.timeout(...) to bound its run time.",
                 DeprecationWarning,
                 stacklevel=3,
             )
