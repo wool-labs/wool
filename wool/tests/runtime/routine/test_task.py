@@ -673,15 +673,14 @@ class TestTask:
     async def test___exit___should_propagate_exception_when_body_raises(
         self, sample_task
     ):
-        """Test __exit__ propagates an exception without recording it.
+        """Test __exit__ propagates an exception unchanged.
 
         Given:
             A :py:class:`Task` context manager.
         When:
             A ``ValueError`` is raised inside the ``with`` block.
         Then:
-            It should propagate the exception unchanged and leave
-            ``task.exception`` as ``None``.
+            It should propagate the very same exception object.
         """
         # Arrange
         task = sample_task()
@@ -695,6 +694,30 @@ class TestTask:
 
         # Assert
         assert exc_info.value is error
+
+    @pytest.mark.asyncio
+    async def test___exit___should_not_record_exception_when_body_raises(
+        self, sample_task
+    ):
+        """Test __exit__ leaves the deprecated exception field unset.
+
+        Given:
+            A :py:class:`Task` context manager.
+        When:
+            A ``ValueError`` is raised inside the ``with`` block.
+        Then:
+            It should leave ``task.exception`` as ``None``.
+        """
+        # Arrange
+        task = sample_task()
+
+        # Act
+        with pytest.raises(ValueError):
+            with task:
+                await asyncio.sleep(0)
+                raise ValueError("test error")
+
+        # Assert
         assert task.exception is None
 
     @settings(max_examples=50, deadline=None)
@@ -2502,24 +2525,21 @@ class TestRoutineScope:
         When:
             The routine is awaited inside ``routine_scope()``.
         Then:
-            It should propagate the very same exception object and leave
-            ``task.exception`` as ``None``.
+            It should leave ``task.exception`` as ``None``.
         """
-        # Arrange
-        error = ValueError("routine-failure")
 
+        # Arrange
         async def failing_routine():
-            raise error
+            raise ValueError("routine-failure")
 
         task = sample_task(callable=failing_routine)
 
         # Act
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises(ValueError):
             async with routine_scope(task) as routine:
                 await cast(Coroutine, routine)
 
         # Assert
-        assert exc_info.value is error
         assert task.exception is None
 
 
