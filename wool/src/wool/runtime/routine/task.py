@@ -121,9 +121,10 @@ class Task(Generic[W]):
     :param timeout:
         Inert. Nothing enforces it and it is not sent to the worker;
         the runtime has no per-task execution timeout. To bound a
-        routine's run time, wrap the call in `asyncio.timeout`, which
-        cancels the routine on the worker when it expires. Passing a
-        non-zero value emits a `DeprecationWarning`.
+        routine's run time, wrap the call in `asyncio.timeout`; on
+        expiry the dispatch is cancelled and the routine receives
+        `CancelledError` at its next `await` on the worker. Passing a
+        truthy value emits a `DeprecationWarning`.
 
         .. deprecated:: 0.17.1
            Will be removed in 0.18.
@@ -190,7 +191,8 @@ class Task(Generic[W]):
                 "Task.timeout is deprecated and will be removed in 0.18; it is "
                 "neither sent to the worker nor enforced, and the runtime has "
                 "no per-task execution timeout. Wrap the routine call in "
-                "asyncio.timeout(...) to bound its run time.",
+                "asyncio.timeout(...) to cancel it on expiry; the routine "
+                "receives CancelledError at its next await.",
                 DeprecationWarning,
                 stacklevel=3,
             )
