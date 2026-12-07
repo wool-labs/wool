@@ -479,7 +479,7 @@ class TestTask:
             exception = TaskException("ValueError", traceback=[])
 
         # Act & assert
-        with pytest.warns(DeprecationWarning, match="exception"):
+        with pytest.warns(DeprecationWarning, match="Task.exception"):
             Task(
                 id=uuid4(),
                 callable=sample_async_callable,
@@ -489,13 +489,15 @@ class TestTask:
                 exception=exception,
             )
 
-    def test___post_init___should_attribute_warning_to_caller_when_timeout_given(
-        self, sample_async_callable
+    @pytest.mark.parametrize("field", ["timeout", "exception"])
+    def test___post_init___should_attribute_warning_to_caller_when_deprecated_field_given(  # noqa: E501
+        self, sample_async_callable, field
     ):
-        """Test the timeout deprecation warning points at the caller.
+        """Test a deprecated-field warning points at the caller.
 
         Given:
-            A non-zero ``timeout`` argument.
+            A non-default value for one deprecated field, ``timeout``
+            or ``exception``.
         When:
             A :py:class:`Task` is instantiated with it.
         Then:
@@ -504,41 +506,11 @@ class TestTask:
             dataclass-generated ``__init__``.
         """
         # Arrange
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", DeprecationWarning)
-
-            # Act
-            Task(
-                id=uuid4(),
-                callable=sample_async_callable,
-                args=(),
-                kwargs={},
-                proxy=_PicklableProxy(),
-                timeout=30,
-            )
-
-        # Assert
-        deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
-        assert len(deprecations) == 1
-        assert deprecations[0].filename == __file__
-
-    def test___post_init___should_attribute_warning_to_caller_when_exception_given(
-        self, sample_async_callable
-    ):
-        """Test the exception deprecation warning points at the caller.
-
-        Given:
-            A non-``None`` ``exception`` argument.
-        When:
-            A :py:class:`Task` is instantiated with it.
-        Then:
-            It should attribute the DeprecationWarning to the
-            instantiating frame rather than to the task module or a
-            dataclass-generated ``__init__``.
-        """
-        # Arrange
-        with pytest.warns(DeprecationWarning):
-            exception = TaskException("ValueError", traceback=[])
+        if field == "timeout":
+            kwargs = {"timeout": 30}
+        else:
+            with pytest.warns(DeprecationWarning):
+                kwargs = {"exception": TaskException("ValueError", traceback=[])}
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", DeprecationWarning)
@@ -550,12 +522,13 @@ class TestTask:
                 args=(),
                 kwargs={},
                 proxy=_PicklableProxy(),
-                exception=exception,
+                **kwargs,
             )
 
         # Assert
         deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
         assert len(deprecations) == 1
+        assert f"Task.{field}" in str(deprecations[0].message)
         assert deprecations[0].filename == __file__
 
     def test___post_init___should_warn_twice_when_timeout_and_exception_given(
