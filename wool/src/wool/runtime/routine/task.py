@@ -123,7 +123,7 @@ class Task(Generic[W]):
         the runtime has no per-task execution timeout. To bound a
         routine's run time, wrap the call in `asyncio.timeout`; on
         expiry the dispatch is cancelled and the routine receives
-        `CancelledError` at its next `await` on the worker. Passing a
+        `asyncio.CancelledError` at its next `await` on the worker. Passing a
         truthy value emits a `DeprecationWarning`.
 
         .. deprecated:: 0.17.1
@@ -175,8 +175,7 @@ class Task(Generic[W]):
 
         The runtime-context seed lets a Task built outside an active
         `RuntimeContext` scope still ship the wire defaults when it
-        dispatches. A non-default ``timeout`` or ``exception`` emits
-        a `DeprecationWarning`.
+        dispatches.
         """
         if not isinstance(self.proxy, WorkerProxyLike):
             raise TypeError(
@@ -186,7 +185,8 @@ class Task(Generic[W]):
         # dataclass __init__; construction through a subscripted alias
         # or dataclasses.replace adds a frame, and dataclasses.replace
         # re-warns for a deprecated value carried over from the source
-        # Task. Accepted for warnings that live one minor release.
+        # Task. Such misattributed warnings are hidden under the default
+        # filters. Accepted for warnings that live one minor release.
         if self.timeout:
             warnings.warn(
                 "Task.timeout is deprecated and will be removed in 0.18; it is "
@@ -285,7 +285,7 @@ class Task(Generic[W]):
         :param task:
             A :class:`protocol.Task` message.
         :returns:
-            A :class:`Task` instance with every field restored except
+            A `Task` instance with every field restored except
             the deprecated ``timeout`` and ``exception``, which take
             their defaults; a ``timeout`` sent by an older peer is
             ignored.
@@ -311,7 +311,7 @@ class Task(Generic[W]):
         """Serialize this Task to a protobuf message.
 
         The callable, arguments, and proxy are serialized with
-        :data:`wool.__serializer__`. The deprecated ``timeout`` and
+        `wool.__serializer__`. The deprecated ``timeout`` and
         ``exception`` fields are not written.
 
         :returns:
@@ -345,8 +345,8 @@ class TaskException:
 
     The runtime neither produces nor transports this record: a
     routine's failure reaches the caller as the original exception,
-    re-raised with its type and traceback. Constructing, copying, or
-    unpickling it emits a `DeprecationWarning`.
+    re-raised with its type and traceback. Subclassing, constructing,
+    copying, or unpickling it emits a `DeprecationWarning`.
 
     .. deprecated:: 0.17.1
        Will be removed in 0.18.
