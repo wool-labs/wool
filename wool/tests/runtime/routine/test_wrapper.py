@@ -455,37 +455,6 @@ async def test_routine_should_dispatch_task_without_deprecated_fields(
     assert task.exception is None
 
 
-@pytest.mark.asyncio
-async def test_routine_should_tag_every_call_alike_when_called_from_different_lines(
-    mocker: MockerFixture, mock_proxy_context
-):
-    """Test a routine's tag does not depend on where it is called.
-
-    Given:
-        A ``@routine``-decorated coroutine and a proxy in context.
-    When:
-        The routine is called from two different source lines.
-    Then:
-        It should dispatch both Tasks with the same tag.
-    """
-
-    # Arrange
-    async def mock_dispatch_stream():
-        yield 8
-
-    mock_proxy_context.dispatch = mocker.AsyncMock(
-        side_effect=lambda *a, **k: mock_dispatch_stream()
-    )
-
-    # Act
-    await foo(5, 3)
-    await foo(1, 2)
-
-    # Assert
-    first, second = (c[0][0] for c in mock_proxy_context.dispatch.call_args_list)
-    assert first.tag == second.tag
-
-
 @settings(
     max_examples=20,
     deadline=None,
@@ -1112,6 +1081,41 @@ async def test_routine_with_coroutine_tag(
     task = mock_proxy_context.dispatch.call_args[0][0]
     expected = f"{foo.__module__}.{foo.__qualname__}:{expected_lineno}"
     assert task.tag == expected
+
+
+@pytest.mark.asyncio
+async def test_routine_should_tag_every_call_alike_when_called_from_different_lines(
+    mocker: MockerFixture, mock_proxy_context
+):
+    """Test a routine's tag names its definition site, not the call site.
+
+    Given:
+        A ``@routine``-decorated coroutine and a proxy in context.
+    When:
+        The routine is called from two different source lines.
+    Then:
+        It should dispatch both Tasks tagged with the routine's
+        ``"{module}.{qualname}:{lineno}"`` definition site.
+    """
+
+    # Arrange
+    _, expected_lineno = getsourcelines(foo.__wrapped__)
+    expected = f"{foo.__module__}.{foo.__qualname__}:{expected_lineno}"
+
+    async def mock_dispatch_stream():
+        yield 8
+
+    mock_proxy_context.dispatch = mocker.AsyncMock(
+        side_effect=lambda *a, **k: mock_dispatch_stream()
+    )
+
+    # Act
+    await foo(5, 3)
+    await foo(1, 2)
+
+    # Assert
+    tags = [c[0][0].tag for c in mock_proxy_context.dispatch.call_args_list]
+    assert tags == [expected, expected]
 
 
 @pytest.mark.asyncio
