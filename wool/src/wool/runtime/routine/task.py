@@ -29,6 +29,7 @@ from typing import runtime_checkable
 from uuid import UUID
 
 import cloudpickle
+from typing_extensions import deprecated
 
 import wool
 from wool import protocol
@@ -321,11 +322,15 @@ class Task(Generic[W]):
 
 
 # public
+@deprecated(
+    "TaskException is deprecated and will be removed in 0.18; a routine's "
+    "failure reaches the caller as the original exception, re-raised."
+)
 @dataclass
 class TaskException:
     """Describe an exception by class name and formatted traceback.
 
-    The runtime no longer produces or transports this record: a
+    The runtime neither produces nor transports this record: a
     routine's failure reaches the caller as the original exception,
     re-raised with its type and traceback. Instantiating it emits a
     `DeprecationWarning`.
@@ -341,15 +346,6 @@ class TaskException:
 
     type: str
     traceback: list[str]
-
-    def __post_init__(self):
-        warnings.warn(
-            "TaskException is deprecated and will be removed in 0.18; a "
-            "routine's failure reaches the caller as the original exception, "
-            "re-raised.",
-            DeprecationWarning,
-            stacklevel=3,
-        )
 
 
 _current_task: ContextVar[Task | None] = ContextVar("_current_task", default=None)
