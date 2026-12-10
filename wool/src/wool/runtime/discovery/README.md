@@ -28,7 +28,7 @@ A namespace has three roles. Exactly one **owner** — an entered `LocalDiscover
 
 `LanDiscovery`
 
-Zeroconf DNS-SD (`_wool._tcp.local.`) for network-wide discovery. Workers are advertised as DNS-SD service records on the local network, and subscribers browse for these services and receive events as workers come and go. A service type has no owner, so any number of pools publish and subscribe on it concurrently.
+Zeroconf DNS-SD for network-wide discovery. Workers are advertised as DNS-SD service records on the local network, and subscribers browse for these services and receive events as workers come and go. Each namespace selects a service type, `_wool-<hash>._tcp.local.` with `<hash>` derived from the namespace. Pools and workers constructed independently must pass the same explicit, non-empty namespace to discover each other; the `LanDiscovery` docstring owns the namespace and isolation contract. A service type has no owner, so any number of pools publish and subscribe on it concurrently.
 
 Both protocols optionally accept a filter predicate for targeted subscriptions.
 
@@ -123,8 +123,8 @@ import wool
 async with wool.WorkerPool(discovery=wool.LocalDiscovery.Subscriber("my-namespace")):
     result = await my_routine()
 
-# LAN
-async with wool.WorkerPool(discovery=wool.LanDiscovery()):
+# LAN: browse the workers published under "my-namespace" on the local network
+async with wool.WorkerPool(discovery=wool.LanDiscovery("my-namespace")):
     result = await my_routine()
 ```
 
@@ -139,7 +139,7 @@ import wool
 async with wool.WorkerPool(spawn=4, discovery=wool.LocalDiscovery("my-namespace")):
     result = await my_routine()
 
-# LAN
-async with wool.WorkerPool(spawn=4, discovery=wool.LanDiscovery()):
+# LAN: publish to and browse "my-namespace" on the local network
+async with wool.WorkerPool(spawn=4, discovery=wool.LanDiscovery("my-namespace")):
     result = await my_routine()
 ```

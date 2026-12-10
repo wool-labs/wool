@@ -499,7 +499,7 @@ class WorkerProxy:
 
         from wool.runtime.discovery.lan import LanDiscovery
 
-        discovery = LanDiscovery().subscribe()
+        discovery = LanDiscovery("my-namespace").subscribe()
         async with WorkerProxy(discovery=discovery) as proxy:
             result = await task()
 
