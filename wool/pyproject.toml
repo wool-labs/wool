@@ -6,7 +6,6 @@ requires = [
     "hatchling",
     "packaging",
     "gitpython",
-    "toml",
     "typing-extensions",
 ]
 
@@ -53,9 +52,6 @@ dev = [
     "ruff",
     "uvloop",
 ]
-
-[project.scripts]
-wool = "wool.cli:cli"
 
 [tool.hatch.build]
 sources = ["src"]
