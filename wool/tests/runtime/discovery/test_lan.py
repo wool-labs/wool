@@ -252,21 +252,11 @@ def mock_route_probe(mocker: MockerFixture):
 
 
 @st.composite
-def _addresses_with_ipv4(draw):
-    """Draw a mixed-family address list containing at least one IPv4."""
-    others = draw(
-        st.lists(st.one_of(_ipv4, _routable_ipv6, _link_local_ipv6), max_size=5)
-    )
+def _addresses_including(draw, required, pool):
+    """Draw addresses from ``pool`` with one ``required`` address among them."""
+    others = draw(st.lists(pool, max_size=5))
     index = draw(st.integers(min_value=0, max_value=len(others)))
-    return [*others[:index], draw(_ipv4), *others[index:]]
-
-
-@st.composite
-def _addresses_with_routable_ipv6_only(draw):
-    """Draw an IPv6-only address list containing a routable address."""
-    others = draw(st.lists(st.one_of(_routable_ipv6, _link_local_ipv6), max_size=5))
-    index = draw(st.integers(min_value=0, max_value=len(others)))
-    return [*others[:index], draw(_routable_ipv6), *others[index:]]
+    return [*others[:index], draw(required), *others[index:]]
 
 
 def _unresolvable_lookup(name: str) -> ServiceInfo | None:
@@ -1926,7 +1916,12 @@ class TestLanDiscoverySubscriber:
         # Assert
         assert event.metadata.address == "10.0.0.5:50051"
 
-    @given(addresses=_addresses_with_ipv4(), port=_ports)
+    @given(
+        addresses=_addresses_including(
+            _ipv4, st.one_of(_ipv4, _routable_ipv6, _link_local_ipv6)
+        ),
+        port=_ports,
+    )
     @settings(
         max_examples=30,
         deadline=None,
@@ -1967,7 +1962,12 @@ class TestLanDiscoverySubscriber:
         assert event.metadata.uid == uid
         assert event.metadata.address == f"{expected}:{port}"
 
-    @given(addresses=_addresses_with_routable_ipv6_only(), port=_ports)
+    @given(
+        addresses=_addresses_including(
+            _routable_ipv6, st.one_of(_routable_ipv6, _link_local_ipv6)
+        ),
+        port=_ports,
+    )
     @settings(
         max_examples=30,
         deadline=None,
