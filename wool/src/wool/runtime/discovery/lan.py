@@ -68,6 +68,23 @@ class LoopbackAdvertisementWarning(WoolWarning):
 
 
 # public
+class LinkLocalAdvertisementWarning(WoolWarning):
+    """Emitted when a LAN subscriber skips a link-local advertisement.
+
+    A record whose only addresses are link-local IPv6 (``fe80::/10``)
+    cannot be dialed: it carries no zone index to select the interface
+    the address belongs to. The subscriber skips the record, so the
+    worker it advertises is never discovered. Have the worker advertise
+    a routable address, e.g., through ``advertise_host``.
+
+    Escalating the category to an error, e.g., with
+    ``warnings.simplefilter("error", LinkLocalAdvertisementWarning)``,
+    makes the subscriber's iteration raise it, ending the iteration,
+    instead of skipping the record.
+    """
+
+
+# public
 class LanDiscovery(Discovery):
     """Zeroconf DNS-SD discovery for network-wide worker pools.
 
@@ -514,8 +531,12 @@ class LanDiscovery(Discovery):
             :yields:
                 Discovery events as workers are added, updated, or
                 removed.
+            :raises LinkLocalAdvertisementWarning:
+                If a warnings filter escalates the category to an
+                error and a record advertising only link-local IPv6
+                addresses arrives.
             """
-            event_queue: Queue[DiscoveryEvent] = Queue()
+            event_queue: Queue[DiscoveryEvent | WoolWarning] = Queue()
             service_cache: Dict[str, WorkerMetadata] = {}
 
             aiozc = AsyncZeroconf()
@@ -535,6 +556,8 @@ class LanDiscovery(Discovery):
                 try:
                     while True:
                         event = await event_queue.get()
+                        if isinstance(event, WoolWarning):
+                            raise event
                         yield event
                 finally:
                     await browser.async_cancel()
@@ -557,14 +580,14 @@ class LanDiscovery(Discovery):
             """
 
             aiozc: AsyncZeroconf
-            _event_queue: Queue[DiscoveryEvent]
+            _event_queue: Queue[DiscoveryEvent | WoolWarning]
             _service_cache: Dict[str, WorkerMetadata]
 
             def __init__(
                 self,
                 service_type: str,
                 aiozc: AsyncZeroconf,
-                event_queue: Queue[DiscoveryEvent],
+                event_queue: Queue[DiscoveryEvent | WoolWarning],
                 service_cache: Dict[str, WorkerMetadata],
             ) -> None:
                 self._service_type = service_type
@@ -649,6 +672,11 @@ class LanDiscovery(Discovery):
                 - ``malformed`` at WARNING: the record does not decode,
                   typically because the peer runs an incompatible
                   version.
+                - ``link-local`` at WARNING: the record's only
+                  addresses are link-local IPv6. This skip also issues
+                  `LinkLocalAdvertisementWarning`; a warnings filter
+                  that escalates it to an error delivers it to the
+                  iteration, which raises it.
                 - ``error`` at ERROR, with a traceback: any other
                   failure, including a defect in this listener.
 
@@ -671,6 +699,18 @@ class LanDiscovery(Discovery):
                         return None
                     try:
                         return _deserialize_metadata(service_info)
+                    except LinkLocalAdvertisementWarning as warning:
+                        _log.warning(
+                            "Skipped link-local discovery record %r: %s",
+                            name,
+                            warning,
+                            extra=_dropped("link-local", name),
+                        )
+                        try:
+                            warnings.warn(warning, stacklevel=1)
+                        except LinkLocalAdvertisementWarning as escalated:
+                            await self._event_queue.put(escalated)
+                        return None
                     except ValueError as error:
                         _log.warning(
                             "Skipped malformed discovery record %r: %s",
@@ -814,7 +854,9 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
         WorkerMetadata instance.
     :raises ValueError:
         If required fields are missing or invalid JSON, or the record
-        carries no usable address.
+        carries no address.
+    :raises LinkLocalAdvertisementWarning:
+        If the record's only addresses are link-local IPv6.
     """
     properties = info.decoded_properties
     if missing := {"pid", "version"} - set(k for k, v in properties.items() if v):
@@ -875,16 +917,27 @@ def _advertised_address(info: ServiceInfo) -> str:
         The resolved service record.
     :returns:
         The address to dial the advertised worker at.
+    :raises LinkLocalAdvertisementWarning:
+        If the record's only addresses are link-local IPv6. Raised
+        rather than issued, so the caller decides how to report it.
     :raises ValueError:
-        If the record carries no IPv4 address and no IPv6 address that
-        is not link-local.
+        If the record carries no address at all.
     """
     if ipv4 := info.ip_addresses_by_version(IPVersion.V4Only):
         return f"{ipv4[0]}:{info.port}"
-    for ipv6 in info.ip_addresses_by_version(IPVersion.V6Only):
-        if not ipv6.is_link_local:
-            return f"[{ipv6}]:{info.port}"
-    raise ValueError(f"Service record carries no usable address: {info.name!r}")
+    ipv6 = info.ip_addresses_by_version(IPVersion.V6Only)
+    for address in ipv6:
+        if not address.is_link_local:
+            return f"[{address}]:{info.port}"
+    if ipv6:
+        listed = ", ".join(str(address) for address in ipv6)
+        raise LinkLocalAdvertisementWarning(
+            f"Skipped LAN discovery record {info.name!r}: its only "
+            f"addresses are link-local IPv6 ({listed}), which cannot be "
+            "dialed without a zone index. Advertise a routable address, "
+            "e.g., through advertise_host."
+        )
+    raise ValueError(f"Service record carries no address: {info.name!r}")
 
 
 def _dropped(reason: str, service: str) -> dict[str, str]:

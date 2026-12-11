@@ -18,6 +18,7 @@ import wool.runtime.discovery.lan as lan
 from wool.runtime.discovery.base import DiscoverySubscriberLike
 from wool.runtime.discovery.lan import AdvertiseHostError
 from wool.runtime.discovery.lan import LanDiscovery
+from wool.runtime.discovery.lan import LinkLocalAdvertisementWarning
 from wool.runtime.discovery.lan import LoopbackAdvertisementWarning
 from wool.runtime.worker.metadata import WorkerMetadata
 from wool.utilities.afilter import afilter
@@ -1919,6 +1920,117 @@ class TestLanDiscoverySubscriber:
         assert getattr(record, "wool.discovery.reason") == "error"
         assert record.exc_info is not None
         assert isinstance(record.exc_info[1], RuntimeError)
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_warn_and_skip_when_record_only_link_local(
+        self, subscriber_driver, caplog
+    ):
+        """Test a link-local-only record is reported and skipped.
+
+        Given:
+            A subscriber being iterated, and a record whose only
+            address is a link-local IPv6 address.
+        When:
+            The record is announced, followed by a valid one.
+        Then:
+            It should issue a LinkLocalAdvertisementWarning naming the
+            record, log a WARNING with the ``link-local`` reason, and
+            yield only the valid worker.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        link_local = _record(addresses=("fe80::1",))
+        uid = uuid.uuid4()
+
+        # Act
+        with pytest.warns(LinkLocalAdvertisementWarning) as warned:
+            collected = asyncio.create_task(_collect(subscriber, 1))
+            await subscriber_driver.added(link_local)
+            await subscriber_driver.added(_record(uid))
+            (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == uid
+        (warning,) = warned
+        assert link_local.name in str(warning.message)
+        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        assert record.levelno == logging.WARNING
+        assert getattr(record, "wool.discovery.reason") == "link-local"
+        assert getattr(record, "wool.discovery.service") == link_local.name
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_raise_when_link_local_warning_escalated(
+        self, subscriber_driver
+    ):
+        """Test an escalated link-local warning fails the iteration.
+
+        Given:
+            A subscriber being iterated under a warnings filter that
+            escalates LinkLocalAdvertisementWarning to an error.
+        When:
+            A record whose only address is link-local IPv6 is
+            announced.
+        Then:
+            It should raise LinkLocalAdvertisementWarning to the
+            consumer instead of skipping the record.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        link_local = _record(addresses=("fe80::1",))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", LinkLocalAdvertisementWarning)
+            collected = asyncio.create_task(_collect(subscriber, 1))
+
+            # Act
+            await subscriber_driver.added(link_local)
+
+            # Assert
+            with pytest.raises(LinkLocalAdvertisementWarning, match=link_local.name):
+                await collected
+
+    @pytest.mark.parametrize(
+        ("addresses", "expected"),
+        [
+            (("fe80::1", "10.0.0.5"), "10.0.0.5:50051"),
+            (("fe80::1", "fd00::1"), "[fd00::1]:50051"),
+        ],
+        ids=["ipv4", "routable-ipv6"],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_not_warn_when_link_local_has_routable_peer(
+        self, subscriber_driver, addresses, expected
+    ):
+        """Test a routable address outranks a link-local one silently.
+
+        Given:
+            A subscriber being iterated, and a record listing a
+            link-local IPv6 address ahead of a routable IPv4 or IPv6
+            address.
+        When:
+            The record is announced.
+        Then:
+            It should yield the worker at the routable address without
+            issuing a LinkLocalAdvertisementWarning.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+
+        # Act
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            collected = asyncio.create_task(_collect(subscriber, 1))
+            await subscriber_driver.added(_record(uid, port=50051, addresses=addresses))
+            (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == uid
+        assert event.metadata.address == expected
+        assert not [
+            w for w in caught if issubclass(w.category, LinkLocalAdvertisementWarning)
+        ]
 
     @pytest.mark.asyncio
     async def test___aiter___should_yield_to_every_concurrent_iteration(
