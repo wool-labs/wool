@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import logging
 import socket
 import warnings
 from asyncio import Queue
@@ -15,6 +16,7 @@ from typing import Callable
 from typing import Dict
 from typing import Final
 from typing import Tuple
+from typing import TypeAlias
 from uuid import UUID
 from uuid import uuid4
 
@@ -36,6 +38,19 @@ from wool.runtime.discovery.base import PredicateFunction
 from wool.runtime.discovery.pool import SubscriberMeta
 from wool.runtime.worker.metadata import WorkerMetadata
 from wool.utilities.afilter import afilter
+
+_log = logging.getLogger(__name__)
+
+_LINK_LOCAL_REMEDY: Final = (
+    "which cannot be dialed without a zone index; advertise a routable "
+    "address, e.g., through advertise_host"
+)
+
+_LINK_LOCAL_WARNING: Final = (
+    "Skipped a LAN discovery record whose only addresses are link-local "
+    f"IPv6, {_LINK_LOCAL_REMEDY}. Each skipped record is logged on the "
+    "wool.runtime.discovery.lan logger."
+)
 
 
 # public
@@ -62,6 +77,53 @@ class LoopbackAdvertisementWarning(WoolWarning):
     or set ``advertise_host``. Deliberate same-host use can silence
     the category via `warnings.filterwarnings`.
     """
+
+
+# public
+class LinkLocalAdvertisementWarning(WoolWarning):
+    """Emitted when a LAN discovery record advertises only link-local IPv6.
+
+    A link-local IPv6 address (``fe80::/10``) cannot be dialed without a
+    zone index selecting the interface it belongs to, and the
+    subscriber learns none from the record. A subscriber skips a record whose only
+    addresses are link-local, so the worker it advertises is never
+    discovered; a routable IPv4 or IPv6 address on the same record is
+    used instead, without a warning. Have the worker advertise a
+    routable address, e.g., through ``advertise_host``.
+
+    The warning's text is fixed, so the default filter shows it once
+    per process. Each skipped record is also logged, with its service
+    name, as `LanDiscovery.Subscriber` describes.
+
+    Escalating the category to an error, e.g., with
+    ``warnings.simplefilter("error", LinkLocalAdvertisementWarning)``
+    or a filter on `WoolWarning`, turns the skip into a hard failure:
+    the subscription raises the warning, naming the record. The raised
+    warning is a `Warning`, not a `~wool.WoolError`, so an
+    ``except wool.WoolError`` clause does not catch it. Match the
+    filter on the category rather than the message: the issued text is
+    the fixed one above, not the record-specific text the subscription
+    raises. Subscribers sharing a namespace share one subscription, so
+    this ends every iteration of it, and any peer on the namespace can
+    trigger it. A `WorkerPool` discovering workers through it stops
+    tracking membership: workers it already admitted stay
+    dispatchable, and the warning is raised in place of
+    `~wool.NoWorkersAvailable` or a quorum timeout, or from leaving
+    the pool, once that membership no longer serves.
+
+    The warning is issued by the subscriber's listener, attributed to
+    this module rather than to the consuming code, so install the
+    filter process-wide before discovery starts rather than scoping it
+    to a calling module or to a `warnings.catch_warnings` block around
+    the iteration. Filters are per process and are not carried into
+    worker processes, so a worker that discovers workers for nested
+    dispatch skips and warns unless the filter is installed in that
+    process too.
+    """
+
+
+_Delivery: TypeAlias = DiscoveryEvent | LinkLocalAdvertisementWarning
+"""An item the listener queues: an event, or the escalated warning."""
 
 
 # public
@@ -98,6 +160,9 @@ class LanDiscovery(Discovery):
           lifetime.
 
         The advertised host must never be a wildcard or empty string.
+        An IPv6 host is discovered as ``[host]:port``. A link-local
+        IPv6 host (``fe80::/10``) cannot be dialed, so subscribers skip
+        its records and issue `LinkLocalAdvertisementWarning`.
         Callables and hostname values are resolved synchronously on
         the event loop on the first publish event. Keep callables fast
         and prefer IP literals.
@@ -477,6 +542,25 @@ class LanDiscovery(Discovery):
         one Zeroconf browser; see
         `~wool.runtime.discovery.pool.SubscriberMeta`.
 
+        A record that yields no worker is skipped rather than ending the
+        subscription, unless a warnings filter escalates
+        `LinkLocalAdvertisementWarning`, in which case the iteration
+        raises it. Each skip is logged once on the
+        ``wool.runtime.discovery.lan`` logger. The log record's ``extra`` carries
+        ``wool.discovery.backend`` (``"lan"``), ``wool.discovery.service``
+        (the record's service name) and ``wool.discovery.reason``, at a
+        level that fits the reason:
+
+        - ``unresolvable`` at DEBUG: the record's lookup returned
+          nothing. This is expected churn, e.g., a service caught
+          mid-registration or racing its own removal.
+        - ``malformed`` at WARNING: the record does not decode,
+          typically because the peer runs an incompatible version.
+        - ``link-local`` at WARNING: the record's only addresses are
+          link-local IPv6; see `LinkLocalAdvertisementWarning`.
+        - ``error`` at ERROR, with a traceback: any other failure,
+          including a defect in the subscriber itself.
+
         :param service_type:
             The DNS-SD service type string for this namespace.
         """
@@ -511,8 +595,12 @@ class LanDiscovery(Discovery):
             :yields:
                 Discovery events as workers are added, updated, or
                 removed.
+            :raises LinkLocalAdvertisementWarning:
+                If a warnings filter escalates the category to an
+                error and a record advertising only link-local IPv6
+                addresses arrives.
             """
-            event_queue: Queue[DiscoveryEvent] = Queue()
+            event_queue: Queue[_Delivery] = Queue()
             service_cache: Dict[str, WorkerMetadata] = {}
 
             aiozc = AsyncZeroconf()
@@ -532,6 +620,8 @@ class LanDiscovery(Discovery):
                 try:
                     while True:
                         event = await event_queue.get()
+                        if isinstance(event, LinkLocalAdvertisementWarning):
+                            raise event
                         yield event
                 finally:
                     await browser.async_cancel()
@@ -554,14 +644,14 @@ class LanDiscovery(Discovery):
             """
 
             aiozc: AsyncZeroconf
-            _event_queue: Queue[DiscoveryEvent]
+            _event_queue: Queue[_Delivery]
             _service_cache: Dict[str, WorkerMetadata]
 
             def __init__(
                 self,
                 service_type: str,
                 aiozc: AsyncZeroconf,
-                event_queue: Queue[DiscoveryEvent],
+                event_queue: Queue[_Delivery],
                 service_cache: Dict[str, WorkerMetadata],
             ) -> None:
                 self._service_type = service_type
@@ -602,50 +692,24 @@ class LanDiscovery(Discovery):
             async def _handle_add_service(self, type_: str, name: str):
                 """Fetch a service's info and emit a worker-added event.
 
-                Unresolvable or malformed records are skipped silently
-                so a bad announcement never breaks the event stream.
+                A record that yields no worker is skipped; see
+                `_resolve`.
                 """
-                try:
-                    if not (
-                        service_info := await self.aiozc.async_get_service_info(
-                            type_, name
-                        )
-                    ):
-                        return
-
-                    try:
-                        metadata = _deserialize_metadata(service_info)
-                    except ValueError:
-                        return
-
+                if metadata := await self._resolve(type_, name):
                     self._service_cache[name] = metadata
                     await self._event_queue.put(
                         DiscoveryEvent("worker-added", metadata=metadata)
                     )
-                except Exception:  # pragma: no cover
-                    pass
 
             async def _handle_update_service(self, type_: str, name: str):
                 """Fetch a service's info and emit an update event.
 
                 Updates for untracked services promote to worker-added
-                events. Unresolvable or malformed records are skipped
-                silently so a bad announcement never breaks the event
-                stream.
+                events. A record that yields no worker is skipped, and
+                a tracked worker keeps its last metadata; see
+                `_resolve`.
                 """
-                try:
-                    if not (
-                        service_info := await self.aiozc.async_get_service_info(
-                            type_, name
-                        )
-                    ):
-                        return
-
-                    try:
-                        metadata = _deserialize_metadata(service_info)
-                    except ValueError:
-                        return
-
+                if metadata := await self._resolve(type_, name):
                     if name not in self._service_cache:
                         self._service_cache[name] = metadata
                         await self._event_queue.put(
@@ -656,8 +720,71 @@ class LanDiscovery(Discovery):
                         await self._event_queue.put(
                             DiscoveryEvent("worker-updated", metadata=metadata)
                         )
-                except Exception:  # pragma: no cover
-                    pass
+
+            async def _resolve(self, type_: str, name: str) -> WorkerMetadata | None:
+                """Fetch and decode the worker a service advertises.
+
+                A record that yields no worker is skipped and logged as
+                `LanDiscovery.Subscriber` describes, rather than
+                raised, so one bad announcement cannot break the event
+                stream. A link-local-only record also issues
+                `LinkLocalAdvertisementWarning`; when a warnings filter
+                escalates it to an error, the record's own warning is
+                put on the event queue for the iteration to raise.
+
+                :param type_:
+                    The service type the record was announced under.
+                :param name:
+                    The service name of the record.
+                :returns:
+                    The advertised worker, or ``None`` when the record
+                    is skipped.
+                """
+                try:
+                    service_info = await self.aiozc.async_get_service_info(type_, name)
+                    if not service_info:
+                        _log.debug(
+                            "Skipped unresolvable discovery record %r",
+                            name,
+                            extra=_dropped("unresolvable", name),
+                        )
+                        return None
+                    try:
+                        return _deserialize_metadata(service_info)
+                    except LinkLocalAdvertisementWarning as warning:
+                        _log.warning(
+                            "Skipped link-local discovery record: %s",
+                            str(warning),
+                            extra=_dropped("link-local", name),
+                        )
+                        try:
+                            # Fixed text keeps the warnings registry to one
+                            # entry; the record's details are logged above.
+                            warnings.warn(
+                                _LINK_LOCAL_WARNING, LinkLocalAdvertisementWarning
+                            )
+                        except LinkLocalAdvertisementWarning:
+                            # Without its traceback, the queued warning does
+                            # not pin this frame, and the listener through
+                            # it, while it waits; raising it gives it a new
+                            # traceback through the iteration's frame.
+                            await self._event_queue.put(warning.with_traceback(None))
+                        return None
+                    except ValueError as error:
+                        _log.warning(
+                            "Skipped malformed discovery record %r: %s",
+                            name,
+                            str(error),
+                            extra=_dropped("malformed", name),
+                        )
+                        return None
+                except Exception:
+                    _log.exception(
+                        "Skipped discovery record %r after an unexpected error",
+                        name,
+                        extra=_dropped("error", name),
+                    )
+                    return None
 
 
 def _split_host_port(address: str) -> Tuple[str, int]:
@@ -785,7 +912,11 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
     :returns:
         WorkerMetadata instance.
     :raises ValueError:
-        If required fields are missing or invalid JSON.
+        If required fields are missing, ``tags`` or ``extra`` is not
+        valid JSON of the expected shape, or the record carries no
+        address.
+    :raises LinkLocalAdvertisementWarning:
+        If the record's only addresses are link-local IPv6.
     """
     properties = info.decoded_properties
     if missing := {"pid", "version"} - set(k for k, v in properties.items() if v):
@@ -799,12 +930,17 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
     version = properties["version"]
 
     if "tags" in properties and properties["tags"]:
-        tags = frozenset(json.loads(properties["tags"]))
+        tags = json.loads(properties["tags"])
+        if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+            raise ValueError("Property tags is not a JSON array of strings")
+        tags = frozenset(tags)
     else:
         tags = frozenset()
 
     if "extra" in properties and properties["extra"]:
         extra = json.loads(properties["extra"])
+        if not isinstance(extra, dict):
+            raise ValueError("Property extra is not a JSON object")
     else:
         extra = {}
 
@@ -821,10 +957,9 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
     service_name = info.name
     uid_str = service_name.split(".")[0]
 
-    ip = info.ip_addresses_by_version(IPVersion.V4Only)[0]
     return WorkerMetadata(
         uid=UUID(uid_str),
-        address=f"{ip}:{info.port}",
+        address=_advertised_address(info),
         pid=pid,
         version=version,
         tags=tags,
@@ -832,3 +967,60 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
         secure=secure,
         identity=identity,
     )
+
+
+def _advertised_address(info: ServiceInfo) -> str:
+    """Select the dialable ``host:port`` address a record advertises.
+
+    The first IPv4 address wins. A record without one falls back to
+    its first IPv6 address that is not link-local, bracketed as
+    ``[host]:port`` so the result still splits into host and port. A
+    link-local IPv6 address is never selected: it is dialable only
+    with a zone index, which the subscriber does not learn from the
+    record.
+
+    :param info:
+        The resolved service record.
+    :returns:
+        The address to dial the advertised worker at.
+    :raises LinkLocalAdvertisementWarning:
+        If the record's only addresses are link-local IPv6. Raised
+        rather than issued, so the caller decides how to report it.
+    :raises ValueError:
+        If the record carries no address at all.
+    """
+    if ipv4 := info.ip_addresses_by_version(IPVersion.V4Only):
+        return f"{ipv4[0]}:{info.port}"
+    ipv6 = info.ip_addresses_by_version(IPVersion.V6Only)
+    for address in ipv6:
+        if not address.is_link_local:
+            return f"[{address}]:{info.port}"
+    if ipv6:
+        listed = ", ".join(str(address) for address in ipv6)
+        raise LinkLocalAdvertisementWarning(
+            f"LAN discovery record {info.name!r} advertises only link-local "
+            f"IPv6 addresses ({listed}), {_LINK_LOCAL_REMEDY}"
+        )
+    raise ValueError(f"Service record carries no address: {info.name!r}")
+
+
+def _dropped(reason: str, service: str) -> dict[str, str]:
+    """Build the structured log fields for a skipped discovery record.
+
+    The keys are backend-agnostic, so a log pipeline can aggregate
+    skips across discovery backends by reason. They name the
+    dimensions of the ``wool.discovery.records_dropped`` counter that
+    these skips would feed.
+
+    :param reason:
+        Why the record was skipped.
+    :param service:
+        The service name of the skipped record.
+    :returns:
+        The fields to pass as a log call's ``extra``.
+    """
+    return {
+        "wool.discovery.backend": "lan",
+        "wool.discovery.reason": reason,
+        "wool.discovery.service": service,
+    }

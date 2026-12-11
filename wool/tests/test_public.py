@@ -76,6 +76,7 @@ def test_public_api_completeness_should_match_expected_surface():
         "BackpressureLike",
         "BoundWorkerFactory",
         "ChannelOptions",
+        "LinkLocalAdvertisementWarning",
         "LocalWorker",
         "LoopbackAdvertisementWarning",
         "Worker",

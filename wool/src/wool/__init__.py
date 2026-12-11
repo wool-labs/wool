@@ -36,6 +36,7 @@ from wool.runtime.discovery.exceptions import DiscoveryNamespaceNotFound
 from wool.runtime.discovery.exceptions import DiscoveryWorkerNotFound
 from wool.runtime.discovery.lan import AdvertiseHostError
 from wool.runtime.discovery.lan import LanDiscovery
+from wool.runtime.discovery.lan import LinkLocalAdvertisementWarning
 from wool.runtime.discovery.lan import LoopbackAdvertisementWarning
 from wool.runtime.discovery.local import LocalDiscovery
 from wool.runtime.loadbalancer.base import DispatchingLoadBalancerLike
@@ -152,6 +153,7 @@ __all__ = [
     "IneffectivePeersWarning",
     "IneffectiveQuorumTimeoutWarning",
     "LanDiscovery",
+    "LinkLocalAdvertisementWarning",
     "LoadBalancerContextLike",
     "LoadBalancerContextView",
     "LoadBalancerLike",

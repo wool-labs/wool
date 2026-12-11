@@ -1,6 +1,8 @@
 import asyncio
+import logging
 import os
 import socket
+import traceback
 import uuid
 import warnings
 from types import MappingProxyType
@@ -13,10 +15,12 @@ from hypothesis import strategies as st
 from pytest_mock import MockerFixture
 from zeroconf import ServiceInfo
 
+import wool
 import wool.runtime.discovery.lan as lan
 from wool.runtime.discovery.base import DiscoverySubscriberLike
 from wool.runtime.discovery.lan import AdvertiseHostError
 from wool.runtime.discovery.lan import LanDiscovery
+from wool.runtime.discovery.lan import LinkLocalAdvertisementWarning
 from wool.runtime.discovery.lan import LoopbackAdvertisementWarning
 from wool.runtime.worker.metadata import WorkerMetadata
 from wool.utilities.afilter import afilter
@@ -26,6 +30,11 @@ from wool.utilities.afilter import afilter
 # interfaces instead of loopback only.
 _TEST_NAMESPACE = f"test-{uuid.uuid4().hex}"
 _TEST_SERVICE_TYPE = f"_wool-{uuid.uuid4().hex[:6]}._tcp.local."
+
+_ipv4 = st.ip_addresses(v=4)
+_link_local_ipv6 = st.ip_addresses(network="fe80::/10")
+_routable_ipv6 = st.ip_addresses(v=6).filter(lambda a: not a.is_link_local)
+_ports = st.integers(min_value=1, max_value=65535)
 
 
 @pytest.fixture
@@ -147,7 +156,7 @@ class _SubscriberDriver:
 
 
 @pytest.fixture
-def subscriber_driver(mocker: MockerFixture):
+def subscriber_driver_factory(mocker: MockerFixture):
     """Patch the subscriber's two zeroconf seams and drive them by hand.
 
     `LanDiscovery.Subscriber` opens exactly two: it constructs an
@@ -156,33 +165,57 @@ def subscriber_driver(mocker: MockerFixture):
     network boundaries, which is the only place the test guide permits
     mocking, and replacing them leaves every line of wool's own
     listener under test.
+
+    Returns a callable that installs a fresh `_SubscriberDriver` for a
+    service type, defaulting to the module's. Each call re-patches both
+    seams, so a Hypothesis test can start every example with a driver
+    no earlier example has attached to; the patches stack and are all
+    undone at teardown.
     """
-    driver = _SubscriberDriver(_TEST_SERVICE_TYPE)
 
-    aiozc = mocker.MagicMock()
-    aiozc.async_close = mocker.AsyncMock()
-    aiozc.async_get_service_info = mocker.AsyncMock(
-        side_effect=lambda type_, name, *args, **kwargs: driver.resolve(name)
-    )
-    mocker.patch.object(lan, "AsyncZeroconf", return_value=aiozc)
+    def install(service_type: str = _TEST_SERVICE_TYPE) -> _SubscriberDriver:
+        driver = _SubscriberDriver(service_type)
 
-    def browse(zc, service_type, listener, *args, **kwargs):
-        driver.attach(listener)
-        browser = mocker.MagicMock()
-        browser.async_cancel = mocker.AsyncMock()
-        return browser
+        aiozc = mocker.MagicMock()
+        aiozc.async_close = mocker.AsyncMock()
+        aiozc.async_get_service_info = mocker.AsyncMock(
+            side_effect=lambda type_, name, *args, **kwargs: driver.resolve(name)
+        )
+        mocker.patch.object(lan, "AsyncZeroconf", return_value=aiozc)
 
-    mocker.patch.object(lan, "AsyncServiceBrowser", side_effect=browse)
-    return driver
+        def browse(zc, service_type, listener, *args, **kwargs):
+            driver.attach(listener)
+            browser = mocker.MagicMock()
+            browser.async_cancel = mocker.AsyncMock()
+            return browser
+
+        mocker.patch.object(lan, "AsyncServiceBrowser", side_effect=browse)
+        return driver
+
+    return install
 
 
-def _record(uid=None, *, port=9999, address="127.0.0.1", **properties) -> ServiceInfo:
-    """Build a raw service record advertising ``properties``."""
+@pytest.fixture
+def subscriber_driver(subscriber_driver_factory):
+    """Install a `_SubscriberDriver` for the module's service type."""
+    return subscriber_driver_factory()
+
+
+def _record(
+    uid=None, *, port=9999, addresses=("127.0.0.1",), **properties
+) -> ServiceInfo:
+    """Build a raw service record advertising ``properties``.
+
+    Each of ``addresses`` is an IPv4 or IPv6 literal, packed in order.
+    """
     uid = uid if uid is not None else uuid.uuid4()
     return ServiceInfo(
         _TEST_SERVICE_TYPE,
         f"{uid}.{_TEST_SERVICE_TYPE}",
-        addresses=[socket.inet_aton(address)],
+        addresses=[
+            socket.inet_pton(socket.AF_INET6 if ":" in a else socket.AF_INET, a)
+            for a in addresses
+        ],
         port=port,
         properties={"pid": "1001", "version": "1.0.0", **properties},
     )
@@ -202,6 +235,11 @@ async def _collect(subscriber, count, *, timeout=2.0):
     return events
 
 
+def _logged(caplog) -> list[logging.LogRecord]:
+    """Return the records the LAN discovery module logged."""
+    return [r for r in caplog.records if r.name == lan.__name__]
+
+
 @pytest.fixture
 def mock_route_probe(mocker: MockerFixture):
     """Patches the UDP probe socket with a deterministic routable IP.
@@ -212,6 +250,43 @@ def mock_route_probe(mocker: MockerFixture):
     probe = mocker.MagicMock()
     probe.getsockname.return_value = ("192.0.2.7", 0)
     return mocker.patch.object(socket, "socket", return_value=probe)
+
+
+@st.composite
+def _addresses_including(draw, required, pool):
+    """Draw addresses from ``pool`` with one ``required`` address among them."""
+    others = draw(st.lists(pool, max_size=5))
+    index = draw(st.integers(min_value=0, max_value=len(others)))
+    return [*others[:index], draw(required), *others[index:]]
+
+
+def _unresolvable_lookup(name: str) -> ServiceInfo | None:
+    """Answer a service-info lookup with nothing, as a vanished peer would."""
+    return None
+
+
+def _malformed_lookup(name: str) -> ServiceInfo | None:
+    """Answer a service-info lookup with a record whose pid does not parse."""
+    return _record(uuid.UUID(name.split(".")[0]), pid="not-a-pid", version="2.0.0")
+
+
+def _failing_lookup(name: str) -> ServiceInfo | None:
+    """Fail a service-info lookup with an unexpected error."""
+    raise RuntimeError("lookup failed")
+
+
+@pytest.fixture
+def namespaced_driver(subscriber_driver_factory):
+    """Drive the subscriber a `LanDiscovery` namespace hands out.
+
+    Announces records under the service type a fresh namespace maps
+    to, so tests can iterate ``LanDiscovery(namespace).subscriber``
+    rather than a subscriber constructed for a fixed service type.
+    Returns the discovery and its driver.
+    """
+    discovery = LanDiscovery(f"test-{uuid.uuid4().hex}")
+    driver = subscriber_driver_factory(discovery.publisher.service_type)
+    return discovery, driver
 
 
 class TestLanDiscovery:
@@ -610,6 +685,75 @@ class TestLanDiscovery:
 
         # Assert
         assert events == []
+
+    @pytest.mark.asyncio
+    async def test_subscriber_should_raise_to_every_iteration_when_link_local_escalated(
+        self, namespaced_driver
+    ):
+        """Test an escalated link-local warning reaches pooled consumers.
+
+        Given:
+            Two concurrent iterations of the subscriber a LanDiscovery
+            namespace hands out, under a warnings filter that escalates
+            LinkLocalAdvertisementWarning to an error.
+        When:
+            A record whose only address is link-local IPv6 is
+            announced in that namespace.
+        Then:
+            It should raise LinkLocalAdvertisementWarning in both
+            iterations, since they share one underlying subscriber.
+        """
+        # Arrange
+        discovery, driver = namespaced_driver
+        link_local = _record(addresses=("fe80::1",))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", LinkLocalAdvertisementWarning)
+            first = asyncio.create_task(_collect(discovery.subscriber, 1))
+            second = asyncio.create_task(_collect(discovery.subscriber, 1))
+
+            # Act
+            await driver.added(link_local)
+            outcomes = await asyncio.gather(first, second, return_exceptions=True)
+
+        # Assert
+        assert len(outcomes) == 2
+        for outcome in outcomes:
+            assert isinstance(outcome, LinkLocalAdvertisementWarning)
+            assert link_local.name in str(outcome)
+
+    @pytest.mark.asyncio
+    async def test_subscribe_should_raise_through_filter_when_link_local_escalated(
+        self, namespaced_driver
+    ):
+        """Test an escalated link-local warning passes through a filter.
+
+        Given:
+            An iteration of a filtered subscriber from a LanDiscovery
+            namespace, under a warnings filter that escalates
+            LinkLocalAdvertisementWarning to an error.
+        When:
+            A record whose only address is link-local IPv6 is
+            announced in that namespace.
+        Then:
+            It should raise LinkLocalAdvertisementWarning to the
+            consumer rather than the filter swallowing it.
+        """
+        # Arrange
+        discovery, driver = namespaced_driver
+        subscriber = discovery.subscribe(lambda worker: True)
+        link_local = _record(addresses=("fe80::1",))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", LinkLocalAdvertisementWarning)
+            collected = asyncio.create_task(_collect(subscriber, 1))
+
+            # Act
+            await driver.added(link_local)
+
+            # Assert
+            with pytest.raises(LinkLocalAdvertisementWarning, match=link_local.name):
+                await collected
 
 
 class TestLanDiscoveryPublisher:
@@ -1290,33 +1434,34 @@ class TestLanDiscoveryPublisher:
             assert publisher.services == {}
             mock_zeroconf.async_register_service.assert_not_called()
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "IPv6-only advertisements are dropped by the V4Only "
-            "deserializer and never reach subscribers; see #239"
-        ),
+    @pytest.mark.parametrize(
+        ("advertise_host", "bind_address"),
+        [(None, "[fd00::1]:50051"), ("fd00::1", "0.0.0.0:50051")],
+        ids=["bind-host", "advertise-host"],
     )
     @pytest.mark.asyncio
     async def test_publish_worker_added_with_bracketed_ipv6_bind_host(
-        self, worker_factory
+        self, worker_factory, advertise_host, bind_address
     ):
-        """Test an IPv6-bound worker is discoverable by a subscriber.
+        """Test an IPv6-advertised worker is discoverable by a subscriber.
 
         Given:
-            A Publisher and Subscriber on the same host and a worker
-            bound to a bracketed non-wildcard IPv6 literal
+            A Publisher and Subscriber on the same host, and a worker
+            whose advertised host is the routable IPv6 literal
+            ``fd00::1``, either as its bracketed bind host or through
+            an advertise_host over an IPv4 wildcard bind
         When:
             The worker is published and the subscriber is iterated
         Then:
-            It should yield a worker-added event carrying the worker's
-            bracketed IPv6 address. Expected to fail until the V4Only
-            deserializer surfaces IPv6-only records (see #239).
+            It should yield a worker-added event whose address is the
+            IPv6 host bracketed with the worker's port.
         """
         # Arrange
-        publisher = LanDiscovery.Publisher(_TEST_SERVICE_TYPE)
+        publisher = LanDiscovery.Publisher(
+            _TEST_SERVICE_TYPE, advertise_host=advertise_host
+        )
         subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        worker = worker_factory("[fd00::1]:50051")
+        worker = worker_factory(bind_address)
 
         events = []
         worker_discovered = asyncio.Event()
@@ -1347,7 +1492,7 @@ class TestLanDiscoveryPublisher:
 
         # Assert
         assert events[0].type == "worker-added"
-        assert events[0].metadata.address == worker.address
+        assert events[0].metadata.address == "[fd00::1]:50051"
 
     @pytest.mark.asyncio
     async def test_publish_worker_added_with_hostname_advertise_host(
@@ -1675,38 +1820,654 @@ class TestLanDiscoverySubscriber:
         assert event.type == "worker-added"
         assert event.metadata.uid == uid
 
+    @pytest.mark.parametrize(
+        ("uid", "properties"),
+        [
+            (None, {"pid": None, "version": None}),
+            (None, {"addresses": ()}),
+            (None, {"pid": "not-a-pid"}),
+            (None, {"tags": "[unterminated"}),
+            (None, {"extra": "{unterminated"}),
+            ("not-a-uuid", {}),
+            (None, {"tags": "5"}),
+            (None, {"tags": '"ab"'}),
+            (None, {"tags": "[[1]]"}),
+            (None, {"tags": "[1, 2]"}),
+            (None, {"extra": "[1, 2]"}),
+            (None, {"extra": '"s"'}),
+        ],
+        ids=[
+            "missing-required",
+            "no-address",
+            "non-int-pid",
+            "invalid-tags-json",
+            "invalid-extra-json",
+            "non-uuid-name",
+            "tags-number",
+            "tags-string",
+            "tags-nested",
+            "tags-non-string",
+            "extra-list",
+            "extra-string",
+        ],
+    )
+    @pytest.mark.parametrize("announce", ["added", "updated"])
     @pytest.mark.asyncio
-    async def test___aiter___should_skip_a_malformed_record(self, subscriber_driver):
-        """Test an unparsable announcement does not break the stream.
+    async def test___aiter___should_skip_and_log_a_malformed_record(
+        self, subscriber_driver, caplog, announce, uid, properties
+    ):
+        """Test an unparsable announcement is reported without breaking the stream.
 
         Given:
-            A subscriber being iterated, and a record missing the
-            properties every worker must advertise.
+            A subscriber being iterated, and a record that lacks a
+            required property or an address, or carries a value that
+            fails to parse: a non-integer pid, tags or extra that is
+            not JSON of the expected shape, or a service name that
+            does not start with a UUID.
         When:
-            The malformed record is announced, followed by a valid one.
+            The malformed record is announced as a new or changed
+            service, followed by a valid one.
         Then:
             It should yield only the valid worker, so one bad
-            announcement cannot stall discovery for the rest.
+            announcement cannot stall discovery for the rest, and log
+            one WARNING without a traceback, carrying the backend, the
+            ``malformed`` reason, and the service name as structured
+            fields.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        malformed = _record(uid, **properties)
+        good = uuid.uuid4()
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await getattr(subscriber_driver, announce)(malformed)
+        await subscriber_driver.added(_record(good))
+        (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == good
+        (record,) = _logged(caplog)
+        assert record.levelno == logging.WARNING
+        assert getattr(record, "wool.discovery.backend") == "lan"
+        assert getattr(record, "wool.discovery.reason") == "malformed"
+        assert getattr(record, "wool.discovery.service") == malformed.name
+        assert record.exc_info is None
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_yield_a_bracketed_address_when_record_ipv6_only(
+        self, subscriber_driver
+    ):
+        """Test an IPv6-only record surfaces with a dialable address.
+
+        Given:
+            A subscriber being iterated, and a record whose only
+            address is a routable IPv6 address.
+        When:
+            The record is announced.
+        Then:
+            It should yield a worker-added event whose address is the
+            bracketed ``[host]:port`` form.
         """
         # Arrange
         subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        malformed = ServiceInfo(
-            _TEST_SERVICE_TYPE,
-            f"{uuid.uuid4()}.{_TEST_SERVICE_TYPE}",
-            addresses=[socket.inet_aton("127.0.0.1")],
-            port=9998,
-            properties={"garbage": "yes"},
-        )
         uid = uuid.uuid4()
 
         # Act
         collected = asyncio.create_task(_collect(subscriber, 1))
-        await subscriber_driver.added(malformed)
+        await subscriber_driver.added(_record(uid, port=50051, addresses=("fd00::1",)))
+        (event,) = await collected
+
+        # Assert
+        assert event.type == "worker-added"
+        assert event.metadata.uid == uid
+        assert event.metadata.address == "[fd00::1]:50051"
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_prefer_ipv4_when_record_has_both_families(
+        self, subscriber_driver
+    ):
+        """Test a dual-stack record surfaces its IPv4 address.
+
+        Given:
+            A subscriber being iterated, and a record listing an IPv6
+            address ahead of an IPv4 address.
+        When:
+            The record is announced.
+        Then:
+            It should yield a worker-added event carrying the IPv4
+            address.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.added(
+            _record(uid, port=50051, addresses=("fd00::1", "10.0.0.5"))
+        )
+        (event,) = await collected
+
+        # Assert
+        assert event.metadata.address == "10.0.0.5:50051"
+
+    @given(
+        addresses=_addresses_including(
+            _ipv4, st.one_of(_ipv4, _routable_ipv6, _link_local_ipv6)
+        ),
+        port=_ports,
+    )
+    @settings(
+        max_examples=30,
+        deadline=None,
+        suppress_health_check=[HealthCheck.function_scoped_fixture],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_yield_first_ipv4_when_record_has_any_ipv4(
+        self,
+        subscriber_driver_factory,
+        addresses,
+        port,
+    ):
+        """Test IPv4 selection over arbitrary mixed-family records.
+
+        Given:
+            Any record whose addresses mix IPv4, routable IPv6, and
+            link-local IPv6 in any order and include at least one IPv4
+            address, advertised on any port.
+        When:
+            The record is announced to an iterating subscriber.
+        Then:
+            It should yield the worker at the first IPv4 address in
+            record order, with the record's port.
+        """
+        # Arrange
+        subscriber_driver = subscriber_driver_factory()
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+        record = _record(uid, port=port, addresses=tuple(str(a) for a in addresses))
+        expected = next(a for a in addresses if a.version == 4)
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.added(record)
+        (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == uid
+        assert event.metadata.address == f"{expected}:{port}"
+
+    @given(
+        addresses=_addresses_including(
+            _routable_ipv6, st.one_of(_routable_ipv6, _link_local_ipv6)
+        ),
+        port=_ports,
+    )
+    @settings(
+        max_examples=30,
+        deadline=None,
+        suppress_health_check=[HealthCheck.function_scoped_fixture],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_yield_first_routable_ipv6_when_record_has_no_ipv4(
+        self,
+        subscriber_driver_factory,
+        addresses,
+        port,
+    ):
+        """Test IPv6 fallback selection over arbitrary IPv6-only records.
+
+        Given:
+            Any record with no IPv4 address whose IPv6 addresses mix
+            routable and link-local addresses in any order and include
+            at least one routable address, advertised on any port.
+        When:
+            The record is announced to an iterating subscriber.
+        Then:
+            It should yield the worker at the first routable IPv6
+            address in record order, bracketed as ``[host]:port``, and
+            the bracketed host should parse back to that address.
+        """
+        # Arrange
+        subscriber_driver = subscriber_driver_factory()
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+        record = _record(uid, port=port, addresses=tuple(str(a) for a in addresses))
+        expected = next(a for a in addresses if not a.is_link_local)
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.added(record)
+        (event,) = await collected
+
+        # Assert
+        host, _, advertised_port = event.metadata.address.rpartition(":")
+        assert event.metadata.uid == uid
+        assert host.startswith("[") and host.endswith("]")
+        assert socket.inet_pton(socket.AF_INET6, host[1:-1]) == expected.packed
+        assert int(advertised_port) == port
+
+    @pytest.mark.parametrize(
+        ("lookup", "level", "reason"),
+        [
+            (_unresolvable_lookup, logging.DEBUG, "unresolvable"),
+            (_malformed_lookup, logging.WARNING, "malformed"),
+            (_failing_lookup, logging.ERROR, "error"),
+        ],
+        ids=["unresolvable", "malformed", "error"],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_keep_last_metadata_when_an_update_is_skipped(
+        self, subscriber_driver, caplog, mocker: MockerFixture, lookup, level, reason
+    ):
+        """Test a skipped update leaves a tracked worker as it was.
+
+        Given:
+            A subscriber that has already yielded a worker-added event
+            for a record, and a re-announcement of that record whose
+            lookup is unresolvable, malformed, or fails unexpectedly.
+        When:
+            The re-announcement arrives, and the record is then
+            withdrawn.
+        Then:
+            It should log one record at the level the skip reason
+            calls for, yield no worker-updated event, and yield a
+            worker-dropped event carrying the originally added
+            metadata.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+        original = _record(uid, version="1.0.0")
+        collected = asyncio.create_task(_collect(subscriber, 2))
+        await subscriber_driver.added(original)
+        mocker.patch.object(subscriber_driver, "resolve", side_effect=lookup)
+
+        # Act
+        await subscriber_driver.updated(_record(uid, version="2.0.0"))
+        await subscriber_driver.removed(original)
+        added, dropped = await collected
+
+        # Assert
+        assert added.type == "worker-added"
+        assert dropped.type == "worker-dropped"
+        assert dropped.metadata == added.metadata
+        assert dropped.metadata.version == "1.0.0"
+        (record,) = _logged(caplog)
+        assert record.levelno == level
+        assert getattr(record, "wool.discovery.backend") == "lan"
+        assert getattr(record, "wool.discovery.reason") == reason
+        assert getattr(record, "wool.discovery.service") == original.name
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_log_nothing_when_records_decode(
+        self, subscriber_driver, caplog
+    ):
+        """Test a record that decodes leaves no trace on the LAN logger.
+
+        Given:
+            A subscriber being iterated, and a valid record carrying
+            tags and extra properties.
+        When:
+            The record is added, updated, and withdrawn.
+        Then:
+            It should yield worker-added, worker-updated, and
+            worker-dropped events and log nothing on the LAN
+            discovery logger at any level.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+        record = _record(uid, tags='["gpu"]', extra='{"zone": "a"}')
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 3))
+        await subscriber_driver.added(record)
+        await subscriber_driver.updated(_record(uid, version="2.0.0"))
+        await subscriber_driver.removed(record)
+        events = await collected
+
+        # Assert
+        assert [e.type for e in events] == [
+            "worker-added",
+            "worker-updated",
+            "worker-dropped",
+        ]
+        assert events[0].metadata.tags == frozenset({"gpu"})
+        assert _logged(caplog) == []
+
+    @pytest.mark.parametrize(
+        ("lookup", "level", "reason"),
+        [
+            (_unresolvable_lookup, logging.DEBUG, "unresolvable"),
+            (_failing_lookup, logging.ERROR, "error"),
+        ],
+        ids=["unresolvable", "error"],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_log_and_skip_when_a_lookup_yields_no_worker(
+        self, subscriber_driver, caplog, mocker: MockerFixture, lookup, level, reason
+    ):
+        """Test a lookup that yields no worker is reported without breaking the stream.
+
+        Given:
+            A subscriber being iterated, and a service whose info
+            lookup returns nothing or raises an unexpected error.
+        When:
+            The service is announced, followed by a valid one.
+        Then:
+            It should log one record at the level the skip reason
+            calls for, with the failure's traceback only for an
+            unexpected error, and still yield the valid worker.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        skipped = _record()
+        uid = uuid.uuid4()
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        patch = mocker.patch.object(subscriber_driver, "resolve", side_effect=lookup)
+
+        # Act
+        await subscriber_driver.added(skipped)
+        mocker.stop(patch)
         await subscriber_driver.added(_record(uid))
         (event,) = await collected
 
         # Assert
         assert event.metadata.uid == uid
+        (record,) = _logged(caplog)
+        assert record.levelno == level
+        assert getattr(record, "wool.discovery.reason") == reason
+        assert getattr(record, "wool.discovery.service") == skipped.name
+        assert (record.exc_info is not None) == (reason == "error")
+
+    @pytest.mark.parametrize("announce", ["added", "updated"])
+    @pytest.mark.asyncio
+    async def test___aiter___should_warn_and_skip_when_record_only_link_local(
+        self, subscriber_driver, caplog, announce
+    ):
+        """Test a link-local-only record is reported and skipped.
+
+        Given:
+            A subscriber being iterated that has seen no record for a
+            worker, and a record for it whose only address is a
+            link-local IPv6 address.
+        When:
+            The record is announced as a new or changed service,
+            followed by a valid one.
+        Then:
+            It should issue a LinkLocalAdvertisementWarning, log a
+            WARNING naming the record with the ``link-local`` reason,
+            and yield only the valid worker as worker-added, rather
+            than promoting the skipped update.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        link_local = _record(addresses=("fe80::1",))
+        uid = uuid.uuid4()
+
+        # Act
+        with pytest.warns(LinkLocalAdvertisementWarning) as warned:
+            collected = asyncio.create_task(_collect(subscriber, 1))
+            await getattr(subscriber_driver, announce)(link_local)
+            await subscriber_driver.added(_record(uid))
+            (event,) = await collected
+
+        # Assert
+        assert event.type == "worker-added"
+        assert event.metadata.uid == uid
+        assert len(warned) == 1
+        (record,) = _logged(caplog)
+        assert record.levelno == logging.WARNING
+        assert link_local.name in record.getMessage()
+        assert getattr(record, "wool.discovery.reason") == "link-local"
+        assert getattr(record, "wool.discovery.service") == link_local.name
+
+    @pytest.mark.parametrize(
+        "category",
+        [LinkLocalAdvertisementWarning, wool.WoolWarning],
+        ids=["link-local", "wool-warning"],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_raise_when_link_local_warning_escalated(
+        self, subscriber_driver, category
+    ):
+        """Test an escalated link-local warning fails the iteration.
+
+        Given:
+            A subscriber being iterated under a warnings filter that
+            escalates LinkLocalAdvertisementWarning, or the umbrella
+            wool.WoolWarning category, to an error.
+        When:
+            A record whose only address is link-local IPv6 is
+            announced.
+        Then:
+            It should raise LinkLocalAdvertisementWarning, naming the
+            record, to the consumer instead of skipping the record.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        link_local = _record(addresses=("fe80::1",))
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", category)
+            collected = asyncio.create_task(_collect(subscriber, 1))
+
+            # Act
+            await subscriber_driver.added(link_local)
+
+            # Assert
+            with pytest.raises(LinkLocalAdvertisementWarning, match=link_local.name):
+                await collected
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_raise_link_local_warning_without_listener_frames(
+        self, subscriber_driver
+    ):
+        """Test the escalated warning does not carry the listener's frames.
+
+        Given:
+            A subscriber being iterated under a warnings filter that
+            escalates LinkLocalAdvertisementWarning to an error.
+        When:
+            A record whose only address is link-local IPv6 is
+            announced, and the iteration raises the warning.
+        Then:
+            Its traceback should run through the iteration but not
+            through the listener frame that queued it, so a caller
+            holding the warning does not keep the listener alive.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", LinkLocalAdvertisementWarning)
+            collected = asyncio.create_task(_collect(subscriber, 1))
+
+            # Act
+            await subscriber_driver.added(_record(addresses=("fe80::1",)))
+            with pytest.raises(LinkLocalAdvertisementWarning) as raised:
+                await collected
+
+        # Assert
+        frames = [
+            frame.name for frame in traceback.extract_tb(raised.value.__traceback__)
+        ]
+        assert "_event_stream" in frames
+        assert "_resolve" not in frames
+
+    @pytest.mark.parametrize(
+        ("addresses", "expected"),
+        [
+            (("fe80::1", "10.0.0.5"), "10.0.0.5:50051"),
+            (("fe80::1", "fd00::1"), "[fd00::1]:50051"),
+        ],
+        ids=["ipv4", "routable-ipv6"],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_not_warn_when_link_local_has_routable_peer(
+        self, subscriber_driver, addresses, expected
+    ):
+        """Test a routable address outranks a link-local one silently.
+
+        Given:
+            A subscriber being iterated, and a record listing a
+            link-local IPv6 address ahead of a routable IPv4 or IPv6
+            address.
+        When:
+            The record is announced.
+        Then:
+            It should yield the worker at the routable address without
+            issuing a LinkLocalAdvertisementWarning.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+
+        # Act
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            collected = asyncio.create_task(_collect(subscriber, 1))
+            await subscriber_driver.added(_record(uid, port=50051, addresses=addresses))
+            (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == uid
+        assert event.metadata.address == expected
+        assert not [
+            w for w in caught if issubclass(w.category, LinkLocalAdvertisementWarning)
+        ]
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_keep_last_metadata_when_update_only_link_local(
+        self, subscriber_driver
+    ):
+        """Test a tracked worker survives a link-local-only update.
+
+        Given:
+            A subscriber that has yielded worker-added for a record
+            advertising an IPv4 address.
+        When:
+            The record is updated to advertise only a link-local IPv6
+            address, and then withdrawn.
+        Then:
+            It should yield no worker-updated event for the skipped
+            update, and the worker-dropped event should carry the
+            metadata last admitted, IPv4 address included.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+        routable = _record(uid, port=50051, version="1.0.0")
+        link_local = _record(uid, port=50051, addresses=("fe80::1",), version="2.0.0")
+
+        # Act
+        with pytest.warns(LinkLocalAdvertisementWarning):
+            collected = asyncio.create_task(_collect(subscriber, 2))
+            await subscriber_driver.added(routable)
+            await subscriber_driver.updated(link_local)
+            await subscriber_driver.removed(link_local)
+            added, dropped = await collected
+
+        # Assert
+        assert added.type == "worker-added"
+        assert dropped.type == "worker-dropped"
+        assert dropped.metadata.uid == uid
+        assert dropped.metadata.address == "127.0.0.1:50051"
+        assert dropped.metadata.version == "1.0.0"
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_raise_when_link_local_update_escalated(
+        self, subscriber_driver
+    ):
+        """Test an escalated link-local update fails the iteration.
+
+        Given:
+            A subscriber that has yielded worker-added for a record,
+            under a warnings filter that escalates
+            LinkLocalAdvertisementWarning to an error.
+        When:
+            The record is updated to advertise only a link-local IPv6
+            address.
+        Then:
+            It should raise LinkLocalAdvertisementWarning to the
+            consumer after the worker-added event.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+        events = []
+
+        async def consume():
+            async for event in subscriber:
+                events.append(event)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", LinkLocalAdvertisementWarning)
+            consumer = asyncio.create_task(consume())
+
+            # Act
+            await subscriber_driver.added(_record(uid))
+            await subscriber_driver.updated(_record(uid, addresses=("fe80::1",)))
+
+            # Assert
+            with pytest.raises(LinkLocalAdvertisementWarning):
+                await asyncio.wait_for(consumer, timeout=2.0)
+        assert [event.type for event in events] == ["worker-added"]
+
+    @pytest.mark.parametrize("repeat", [True, False], ids=["same", "distinct"])
+    @pytest.mark.asyncio
+    async def test___aiter___should_warn_once_when_link_local_records_repeat(
+        self, subscriber_driver, caplog, repeat
+    ):
+        """Test link-local skips share one warning but are each logged.
+
+        Given:
+            A subscriber being iterated under the default warnings
+            action.
+        When:
+            Two link-local-only records are announced, either the same
+            record twice or two distinct records, followed by a valid
+            record.
+        Then:
+            It should record a single LinkLocalAdvertisementWarning,
+            so the warnings registry does not grow per record, and log
+            one WARNING naming the record for each skip.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        first = _record(addresses=("fe80::1",))
+        second = first if repeat else _record(addresses=("fe80::1",))
+
+        # Act
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("default")
+            collected = asyncio.create_task(_collect(subscriber, 1))
+            await subscriber_driver.added(first)
+            await subscriber_driver.added(second)
+            await subscriber_driver.added(_record())
+            await collected
+
+        # Assert
+        issued = [
+            w for w in caught if issubclass(w.category, LinkLocalAdvertisementWarning)
+        ]
+        assert len(issued) == 1
+        skips = [
+            r.getMessage()
+            for r in _logged(caplog)
+            if getattr(r, "wool.discovery.reason", None) == "link-local"
+        ]
+        assert len(skips) == 2
+        assert first.name in skips[0]
+        assert second.name in skips[1]
 
     @pytest.mark.asyncio
     async def test___aiter___should_yield_to_every_concurrent_iteration(
