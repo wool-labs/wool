@@ -153,7 +153,7 @@ class _SubscriberDriver:
 
 
 @pytest.fixture
-def subscriber_driver(mocker: MockerFixture):
+def subscriber_driver_factory(mocker: MockerFixture):
     """Patch the subscriber's two zeroconf seams and drive them by hand.
 
     `LanDiscovery.Subscriber` opens exactly two: it constructs an
@@ -162,24 +162,40 @@ def subscriber_driver(mocker: MockerFixture):
     network boundaries, which is the only place the test guide permits
     mocking, and replacing them leaves every line of wool's own
     listener under test.
+
+    Returns a callable that installs a fresh `_SubscriberDriver` for a
+    service type, defaulting to the module's. Each call re-patches both
+    seams, so a Hypothesis test can start every example with a driver
+    no earlier example has attached to; the patches stack and are all
+    undone at teardown.
     """
-    driver = _SubscriberDriver(_TEST_SERVICE_TYPE)
 
-    aiozc = mocker.MagicMock()
-    aiozc.async_close = mocker.AsyncMock()
-    aiozc.async_get_service_info = mocker.AsyncMock(
-        side_effect=lambda type_, name, *args, **kwargs: driver.resolve(name)
-    )
-    mocker.patch.object(lan, "AsyncZeroconf", return_value=aiozc)
+    def install(service_type: str = _TEST_SERVICE_TYPE) -> _SubscriberDriver:
+        driver = _SubscriberDriver(service_type)
 
-    def browse(zc, service_type, listener, *args, **kwargs):
-        driver.attach(listener)
-        browser = mocker.MagicMock()
-        browser.async_cancel = mocker.AsyncMock()
-        return browser
+        aiozc = mocker.MagicMock()
+        aiozc.async_close = mocker.AsyncMock()
+        aiozc.async_get_service_info = mocker.AsyncMock(
+            side_effect=lambda type_, name, *args, **kwargs: driver.resolve(name)
+        )
+        mocker.patch.object(lan, "AsyncZeroconf", return_value=aiozc)
 
-    mocker.patch.object(lan, "AsyncServiceBrowser", side_effect=browse)
-    return driver
+        def browse(zc, service_type, listener, *args, **kwargs):
+            driver.attach(listener)
+            browser = mocker.MagicMock()
+            browser.async_cancel = mocker.AsyncMock()
+            return browser
+
+        mocker.patch.object(lan, "AsyncServiceBrowser", side_effect=browse)
+        return driver
+
+    return install
+
+
+@pytest.fixture
+def subscriber_driver(subscriber_driver_factory):
+    """Install a `_SubscriberDriver` for the module's service type."""
+    return subscriber_driver_factory()
 
 
 def _record(
@@ -226,6 +242,36 @@ def mock_route_probe(mocker: MockerFixture):
     probe = mocker.MagicMock()
     probe.getsockname.return_value = ("192.0.2.7", 0)
     return mocker.patch.object(socket, "socket", return_value=probe)
+
+
+_ipv4 = st.ip_addresses(v=4)
+
+
+_link_local_ipv6 = st.ip_addresses(network="fe80::/10")
+
+
+_routable_ipv6 = st.ip_addresses(v=6).filter(lambda a: not a.is_link_local)
+
+
+_ports = st.integers(min_value=1, max_value=65535)
+
+
+@st.composite
+def _addresses_with_ipv4(draw):
+    """Draw a mixed-family address list containing at least one IPv4."""
+    others = draw(
+        st.lists(st.one_of(_ipv4, _routable_ipv6, _link_local_ipv6), max_size=5)
+    )
+    index = draw(st.integers(min_value=0, max_value=len(others)))
+    return [*others[:index], draw(_ipv4), *others[index:]]
+
+
+@st.composite
+def _addresses_with_routable_ipv6_only(draw):
+    """Draw an IPv6-only address list containing a routable address."""
+    others = draw(st.lists(st.one_of(_routable_ipv6, _link_local_ipv6), max_size=5))
+    index = draw(st.integers(min_value=0, max_value=len(others)))
+    return [*others[:index], draw(_routable_ipv6), *others[index:]]
 
 
 class TestLanDiscovery:
@@ -1548,6 +1594,59 @@ class TestLanDiscoveryPublisher:
             service_info = publisher.services[str(worker.uid)]
             assert service_info.decoded_properties["identity"] is None
 
+    @pytest.mark.asyncio
+    async def test_publish_should_surface_bracketed_ipv6_when_advertise_host_ipv6(
+        self,
+        worker_factory,  # noqa: F811
+    ):
+        """Test an IPv6 advertise_host reaches a subscriber dialable.
+
+        Given:
+            A Publisher whose advertise_host is a routable IPv6
+            literal, a Subscriber on the same host, and a worker bound
+            to the IPv4 wildcard.
+        When:
+            The worker is published and the subscriber is iterated.
+        Then:
+            It should yield a worker-added event whose address is the
+            advertise_host bracketed with the worker's port.
+        """
+        # Arrange
+        publisher = LanDiscovery.Publisher(_TEST_SERVICE_TYPE, advertise_host="fd00::1")
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        worker = worker_factory("0.0.0.0:50051")
+
+        events = []
+        worker_discovered = asyncio.Event()
+
+        async def collect():
+            async for event in subscriber:
+                if event.metadata.uid == worker.uid:
+                    events.append(event)
+                    worker_discovered.set()
+                    break
+
+        # Act
+        async with publisher:
+            task = asyncio.create_task(collect())
+            await asyncio.sleep(0.1)
+            await publisher.publish("worker-added", worker)
+
+            try:
+                await asyncio.wait_for(worker_discovered.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pytest.fail("IPv6-advertised worker not discovered within timeout")
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        # Assert
+        assert events[0].type == "worker-added"
+        assert events[0].metadata.address == "[fd00::1]:50051"
+
 
 class TestLanDiscoverySubscriber:
     """Tests for LanDiscovery.Subscriber class.
@@ -1771,6 +1870,92 @@ class TestLanDiscoverySubscriber:
 
         # Assert
         assert event.metadata.address == "10.0.0.5:50051"
+
+    @given(addresses=_addresses_with_ipv4(), port=_ports)
+    @settings(
+        max_examples=30,
+        deadline=None,
+        suppress_health_check=[HealthCheck.function_scoped_fixture],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_yield_first_ipv4_when_record_has_any_ipv4(
+        self,
+        subscriber_driver_factory,
+        addresses,
+        port,
+    ):
+        """Test IPv4 selection over arbitrary mixed-family records.
+
+        Given:
+            Any record whose addresses mix IPv4, routable IPv6, and
+            link-local IPv6 in any order and include at least one IPv4
+            address, advertised on any port.
+        When:
+            The record is announced to an iterating subscriber.
+        Then:
+            It should yield the worker at the first IPv4 address in
+            record order, with the record's port.
+        """
+        # Arrange
+        subscriber_driver = subscriber_driver_factory()
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+        record = _record(uid, port=port, addresses=tuple(str(a) for a in addresses))
+        expected = next(a for a in addresses if a.version == 4)
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.added(record)
+        (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == uid
+        assert event.metadata.address == f"{expected}:{port}"
+
+    @given(addresses=_addresses_with_routable_ipv6_only(), port=_ports)
+    @settings(
+        max_examples=30,
+        deadline=None,
+        suppress_health_check=[HealthCheck.function_scoped_fixture],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_yield_first_routable_ipv6_when_record_has_no_ipv4(
+        self,
+        subscriber_driver_factory,
+        addresses,
+        port,
+    ):
+        """Test IPv6 fallback selection over arbitrary IPv6-only records.
+
+        Given:
+            Any record with no IPv4 address whose IPv6 addresses mix
+            routable and link-local addresses in any order and include
+            at least one routable address, advertised on any port.
+        When:
+            The record is announced to an iterating subscriber.
+        Then:
+            It should yield the worker at the first routable IPv6
+            address in record order, bracketed as ``[host]:port``, and
+            the bracketed host should parse back to that address.
+        """
+        # Arrange
+        subscriber_driver = subscriber_driver_factory()
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+        record = _record(uid, port=port, addresses=tuple(str(a) for a in addresses))
+        expected = next(a for a in addresses if not a.is_link_local)
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.added(record)
+        (event,) = await collected
+
+        # Assert
+        host, _, advertised_port = event.metadata.address.rpartition(":")
+        assert event.metadata.uid == uid
+        assert host.startswith("[") and host.endswith("]")
+        assert socket.inet_pton(socket.AF_INET6, host[1:-1]) == expected.packed
+        assert int(advertised_port) == port
 
     @pytest.mark.asyncio
     async def test___aiter___should_skip_a_record_when_no_address(
