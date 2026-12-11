@@ -971,7 +971,8 @@ def _advertised_address(info: ServiceInfo) -> str:
     its first IPv6 address that is not link-local, bracketed as
     ``[host]:port`` so the result still splits into host and port. A
     link-local IPv6 address is never selected: it is dialable only
-    with a zone index, which the record does not carry.
+    with a zone index, which the subscriber does not learn from the
+    record.
 
     :param info:
         The resolved service record.
