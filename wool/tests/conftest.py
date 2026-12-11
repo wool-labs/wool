@@ -1,3 +1,4 @@
+import contextlib
 import contextvars
 import logging
 from typing import Final
@@ -7,6 +8,8 @@ import pytest
 import pytest_asyncio
 
 import wool
+from tests.helpers import eager_tasks
+from tests.helpers import requires_eager_tasks
 from wool.runtime.resourcepool import ResourcePool
 from wool.runtime.worker.connection import clear_channel_pool
 
@@ -107,6 +110,19 @@ def mock_worker_proxy_cache(mocker):
 @pytest.fixture
 def pool_uri():
     return "wiley-coyote"
+
+
+@pytest.fixture(params=["default", pytest.param("eager", marks=requires_eager_tasks)])
+def task_factory(request):
+    """Return a callable producing a context manager for this task factory.
+
+    Parametrizes a test over the default task factory and
+    `asyncio.eager_task_factory`, which runs a task's first step inside
+    `asyncio.create_task`; the eager case is skipped where it is absent.
+    """
+    if request.param == "eager":
+        return eager_tasks
+    return contextlib.nullcontext
 
 
 # Removed mock_worker_thread fixture - WorkerThread no longer exists after refactoring
