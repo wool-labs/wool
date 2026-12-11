@@ -10,7 +10,6 @@ parallel = true
 sigterm = true
 omit =
     src/wool/__init__.py
-    src/wool/cli.py
     src/wool/protocol/*
 
 
