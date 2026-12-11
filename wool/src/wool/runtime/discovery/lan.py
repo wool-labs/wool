@@ -853,8 +853,9 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
     :returns:
         WorkerMetadata instance.
     :raises ValueError:
-        If required fields are missing or invalid JSON, or the record
-        carries no address.
+        If required fields are missing, ``tags`` or ``extra`` is not
+        valid JSON of the expected shape, or the record carries no
+        address.
     :raises LinkLocalAdvertisementWarning:
         If the record's only addresses are link-local IPv6.
     """
