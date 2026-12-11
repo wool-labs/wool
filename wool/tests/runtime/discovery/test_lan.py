@@ -1819,44 +1819,80 @@ class TestLanDiscoverySubscriber:
         assert event.type == "worker-added"
         assert event.metadata.uid == uid
 
-    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("uid", "properties"),
+        [
+            (None, {"pid": None, "version": None}),
+            (None, {"addresses": ()}),
+            (None, {"pid": "not-a-pid"}),
+            (None, {"tags": "[unterminated"}),
+            (None, {"extra": "{unterminated"}),
+            ("not-a-uuid", {}),
+            (None, {"tags": "5"}),
+            (None, {"tags": '"ab"'}),
+            (None, {"tags": "[[1]]"}),
+            (None, {"tags": "[1, 2]"}),
+            (None, {"extra": "[1, 2]"}),
+            (None, {"extra": '"s"'}),
+        ],
+        ids=[
+            "missing-required",
+            "no-address",
+            "non-int-pid",
+            "invalid-tags-json",
+            "invalid-extra-json",
+            "non-uuid-name",
+            "tags-number",
+            "tags-string",
+            "tags-nested",
+            "tags-non-string",
+            "extra-list",
+            "extra-string",
+        ],
+    )
     @pytest.mark.parametrize("announce", ["added", "updated"])
+    @pytest.mark.asyncio
     async def test___aiter___should_skip_and_log_a_malformed_record(
-        self, subscriber_driver, caplog, announce
+        self, subscriber_driver, caplog, announce, uid, properties
     ):
         """Test an unparsable announcement is reported without breaking the stream.
 
         Given:
-            A subscriber being iterated, and a record missing the
-            properties every worker must advertise.
+            A subscriber being iterated, and a record that lacks a
+            required property or an address, or carries a value that
+            fails to parse: a non-integer pid, tags or extra that is
+            not JSON of the expected shape, or a service name that
+            does not start with a UUID.
         When:
             The malformed record is announced as a new or changed
             service, followed by a valid one.
         Then:
             It should yield only the valid worker, so one bad
             announcement cannot stall discovery for the rest, and log
-            one WARNING carrying the backend, the ``malformed`` reason,
-            and the service name as structured fields.
+            one WARNING without a traceback, carrying the backend, the
+            ``malformed`` reason, and the service name as structured
+            fields.
         """
         # Arrange
         caplog.set_level(logging.DEBUG, logger=lan.__name__)
         subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        malformed = _record(port=9998, pid=None, version=None, garbage="yes")
-        uid = uuid.uuid4()
+        malformed = _record(uid, **properties)
+        good = uuid.uuid4()
 
         # Act
         collected = asyncio.create_task(_collect(subscriber, 1))
         await getattr(subscriber_driver, announce)(malformed)
-        await subscriber_driver.added(_record(uid))
+        await subscriber_driver.added(_record(good))
         (event,) = await collected
 
         # Assert
-        assert event.metadata.uid == uid
+        assert event.metadata.uid == good
         (record,) = _logged(caplog)
         assert record.levelno == logging.WARNING
         assert getattr(record, "wool.discovery.backend") == "lan"
         assert getattr(record, "wool.discovery.reason") == "malformed"
         assert getattr(record, "wool.discovery.service") == malformed.name
+        assert record.exc_info is None
 
     @pytest.mark.asyncio
     async def test___aiter___should_yield_a_bracketed_address_when_record_ipv6_only(
@@ -2012,34 +2048,6 @@ class TestLanDiscoverySubscriber:
         assert socket.inet_pton(socket.AF_INET6, host[1:-1]) == expected.packed
         assert int(advertised_port) == port
 
-    @pytest.mark.asyncio
-    async def test___aiter___should_skip_a_record_when_no_address(
-        self, subscriber_driver
-    ):
-        """Test an address-less record does not break the stream.
-
-        Given:
-            A subscriber being iterated, and a record that carries no
-            address at all.
-        When:
-            The address-less record is announced, followed by a valid
-            one.
-        Then:
-            It should yield only the valid worker.
-        """
-        # Arrange
-        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        uid = uuid.uuid4()
-
-        # Act
-        collected = asyncio.create_task(_collect(subscriber, 1))
-        await subscriber_driver.added(_record(addresses=()))
-        await subscriber_driver.added(_record(uid))
-        (event,) = await collected
-
-        # Assert
-        assert event.metadata.uid == uid
-
     @pytest.mark.parametrize(
         ("lookup", "level", "reason"),
         [
@@ -2092,71 +2100,6 @@ class TestLanDiscoverySubscriber:
         assert getattr(record, "wool.discovery.backend") == "lan"
         assert getattr(record, "wool.discovery.reason") == reason
         assert getattr(record, "wool.discovery.service") == original.name
-
-    @pytest.mark.parametrize(
-        ("uid", "properties"),
-        [
-            (None, {"pid": "not-a-pid"}),
-            (None, {"tags": "[unterminated"}),
-            (None, {"extra": "{unterminated"}),
-            ("not-a-uuid", {}),
-            (None, {"tags": "5"}),
-            (None, {"tags": '"ab"'}),
-            (None, {"tags": "[[1]]"}),
-            (None, {"tags": "[1, 2]"}),
-            (None, {"extra": "[1, 2]"}),
-            (None, {"extra": '"s"'}),
-        ],
-        ids=[
-            "non-int-pid",
-            "invalid-tags-json",
-            "invalid-extra-json",
-            "non-uuid-name",
-            "tags-number",
-            "tags-string",
-            "tags-nested",
-            "tags-non-string",
-            "extra-list",
-            "extra-string",
-        ],
-    )
-    @pytest.mark.asyncio
-    async def test___aiter___should_log_malformed_when_a_property_fails_to_parse(
-        self, subscriber_driver, caplog, uid, properties
-    ):
-        """Test an unparsable property value is classified as malformed.
-
-        Given:
-            A subscriber being iterated, and a record carrying every
-            required property but one value that fails to parse: a
-            non-integer pid, tags or extra that is not JSON of the
-            expected shape, or a service name that does not start
-            with a UUID.
-        When:
-            The record is announced, followed by a valid one.
-        Then:
-            It should log one WARNING with the ``malformed`` reason
-            and no traceback, and still yield the valid worker.
-        """
-        # Arrange
-        caplog.set_level(logging.DEBUG, logger=lan.__name__)
-        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        bad = _record(uid, **properties)
-        good = uuid.uuid4()
-
-        # Act
-        collected = asyncio.create_task(_collect(subscriber, 1))
-        await subscriber_driver.added(bad)
-        await subscriber_driver.added(_record(good))
-        (event,) = await collected
-
-        # Assert
-        assert event.metadata.uid == good
-        (record,) = _logged(caplog)
-        assert record.levelno == logging.WARNING
-        assert getattr(record, "wool.discovery.reason") == "malformed"
-        assert getattr(record, "wool.discovery.service") == bad.name
-        assert record.exc_info is None
 
     @pytest.mark.asyncio
     async def test___aiter___should_log_nothing_when_records_decode(
