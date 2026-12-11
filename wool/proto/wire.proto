@@ -16,6 +16,8 @@ message Task {
     bytes callable = 7;
     bytes args = 8;
     bytes kwargs = 9;
+    // Unused: Task.timeout is deprecated and is not written or read.
+    // Reserve this field number when the field is removed in 0.18.
     int32 timeout = 10;
     optional RuntimeContext runtime_context = 11;
 }

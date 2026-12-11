@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
-import traceback
+import warnings
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextlib import contextmanager
@@ -29,6 +29,7 @@ from typing import runtime_checkable
 from uuid import UUID
 
 import cloudpickle
+from typing_extensions import deprecated
 
 import wool
 from wool import protocol
@@ -36,6 +37,8 @@ from wool.runtime.context.runtime import RuntimeContext
 
 Args = Tuple
 Kwargs = Dict
+# Types only the deprecated Task.timeout field; remove it, and the
+# SupportsInt import, together with that field in 0.18.
 Timeout = SupportsInt
 Routine: TypeAlias = Coroutine | AsyncGenerator
 W = TypeVar("W", bound=Routine)
@@ -114,19 +117,36 @@ class Task(Generic[W]):
         Keyword arguments for the function.
     :param proxy:
         Proxy object for task dispatch and routing (satisfies
-        :class:`WorkerProxyLike`).
+        `WorkerProxyLike`).
     :param timeout:
-        Task timeout in seconds (0 means no timeout).
+        Inert. Nothing enforces it; the runtime has no per-task
+        execution timeout. To bound a routine's run time, wrap the
+        call in `asyncio.timeout`; see `wool.routine` for how
+        cancellation reaches the worker. Passing a truthy value emits
+        a `DeprecationWarning`; reading or assigning the field does
+        not.
+
+        .. deprecated:: 0.17.1
+           Will be removed in 0.18.
     :param caller:
         UUID of the calling task if this is a nested task.
     :param exception:
-        Exception information if task execution failed.
+        Inert. The runtime never populates it on either side; see
+        `wool.routine` for how a routine's failure reaches the
+        caller. Passing a value other than ``None`` emits a
+        `DeprecationWarning`; reading or assigning the field does not.
+
+        .. deprecated:: 0.17.1
+           Will be removed in 0.18.
     :param tag:
-        Descriptive label identifying the call site, formatted as
-        ``module.qualname:lineno`` by the ``@routine`` wrapper.
+        Descriptive label identifying the routine's definition site,
+        formatted as ``module.qualname:lineno`` by the ``@routine``
+        wrapper, where ``lineno`` is the first line of the definition,
+        decorators included, or ``0`` when the source is unavailable.
+        Every call of one routine carries the same tag.
     :param runtime_context:
-        The active :class:`RuntimeContext` captured at construction
-        time by :meth:`__post_init__` if not supplied. Ships
+        The active `RuntimeContext` captured at construction
+        time by `__post_init__` if not supplied. Ships
         with the dispatch frame so the worker side can restore wire
         defaults (notably ``dispatch_timeout``) for the routine's
         execution.
@@ -143,7 +163,7 @@ class Task(Generic[W]):
     tag: str | None = None
     runtime_context: RuntimeContext | None = None
     # Declare the single-entry guard slot at class scope, matching
-    # :class:`RuntimeContext._dispatch_timeout_token`'s precedent.
+    # `RuntimeContext._dispatch_timeout_token`'s precedent.
     # ``init=False`` keeps the constructor surface unchanged; ``repr=False``
     # / ``compare=False`` keep the field out of repr() and equality so
     # internal lifecycle state doesn't leak into either.
@@ -153,15 +173,40 @@ class Task(Generic[W]):
 
     def __post_init__(self):
         """Validate the proxy, capture the calling task's id, and seed
-        a :class:`RuntimeContext` if one was not supplied.
+        a `RuntimeContext` if one was not supplied.
 
         The runtime-context seed lets a Task built outside an active
-        :class:`RuntimeContext` scope still ship the wire defaults
-        when it dispatches.
+        `RuntimeContext` scope still ship the wire defaults when it
+        dispatches. It also emits the deprecation warnings described
+        for the ``timeout`` and ``exception`` parameters.
         """
         if not isinstance(self.proxy, WorkerProxyLike):
             raise TypeError(
                 f"proxy must conform to WorkerProxyLike, got {type(self.proxy).__name__}"
+            )
+        # stacklevel=3 attributes the warnings to the caller of the
+        # dataclass __init__; construction through a subscripted alias
+        # or dataclasses.replace adds a frame, and dataclasses.replace
+        # re-warns for a deprecated value carried over from the source
+        # Task. Such misattributed warnings are hidden under the default
+        # filters. Accepted for warnings that live one minor release.
+        if self.timeout:
+            warnings.warn(
+                "Task.timeout is deprecated and will be removed in 0.18; it is "
+                "neither sent to the worker nor enforced, and the runtime has "
+                "no per-task execution timeout. Wrap the routine call in "
+                "asyncio.timeout(...) to cancel it on expiry; the routine "
+                "receives CancelledError at its next await.",
+                DeprecationWarning,
+                stacklevel=3,
+            )
+        if self.exception is not None:
+            warnings.warn(
+                "Task.exception is deprecated and will be removed in 0.18; the "
+                "runtime never populates it. A routine's failure is re-raised "
+                "at the call site; see wool.routine.",
+                DeprecationWarning,
+                stacklevel=3,
             )
         # Auto-capture the calling task's id only when ``caller`` was
         # not supplied explicitly — match the ``runtime_context`` seed
@@ -176,9 +221,7 @@ class Task(Generic[W]):
     def __enter__(self) -> Task:
         """Enter the task context.
 
-        Bind this task to the current context. On exit, re-binds
-        the calling task and records any propagating exception
-        on :attr:`exception` for wire transport.
+        Bind this task to the current context.
 
         :raises RuntimeError:
             If the instance is already inside a ``with`` block
@@ -202,11 +245,10 @@ class Task(Generic[W]):
         exception_value: BaseException | None,
         exception_traceback: TracebackType | None,
     ):
-        """Exit the task context and capture exception state.
+        """Exit the task context.
 
-        Re-binds the calling task, if any, to the current context
-        and records any propagating exception on :attr:`exception`
-        for wire transport.
+        Re-binds the calling task, if any, to the current context.
+        A propagating exception is not recorded on ``exception``.
 
         :param exception_type:
             Type of exception that occurred, if any.
@@ -218,17 +260,6 @@ class Task(Generic[W]):
             False to allow exceptions to propagate.
         """
         logging.debug(f"Exiting {self.__class__.__name__} with ID {self.id}")
-        if exception_value is not None:
-            self.exception = TaskException(
-                type(exception_value).__qualname__,
-                traceback=[
-                    y
-                    for x in traceback.format_exception(
-                        exception_type, exception_value, exception_traceback
-                    )
-                    for y in x.split("\n")
-                ],
-            )
         # Guard against __exit__ invoked without a preceding
         # successful __enter__. ``_task_token`` is ``None`` until
         # __enter__ runs; without this guard, ``_current_task.reset(None)``
@@ -248,15 +279,17 @@ class Task(Generic[W]):
     def from_protobuf(cls, task: protocol.Task) -> Task:
         """Deserialize a Task from a protobuf message.
 
-        The payload fields are deserialized with :func:`cloudpickle.loads`
+        The payload fields are deserialized with `cloudpickle.loads`
         — payloads produced by
-        :class:`~wool.runtime.serializer.CloudpickleSerializer` are
+        `~wool.runtime.serializer.CloudpickleSerializer` are
         standard reduce tuples that stock unpickling executes natively.
 
         :param task:
-            A :class:`protocol.Task` message.
+            A `protocol.Task` message.
         :returns:
-            A :class:`Task` instance with all fields restored.
+            A `Task` carrying the message's fields. The deprecated
+            ``timeout`` and ``exception`` take their defaults; a
+            ``timeout`` sent by an older peer is ignored.
         """
         loads = cloudpickle.loads
         runtime_context = (
@@ -271,7 +304,6 @@ class Task(Generic[W]):
             kwargs=loads(task.kwargs),
             caller=UUID(task.caller) if task.caller else None,
             proxy=loads(task.proxy),
-            timeout=task.timeout if task.timeout else 0,
             tag=task.tag if task.tag else None,
             runtime_context=runtime_context,
         )
@@ -280,10 +312,11 @@ class Task(Generic[W]):
         """Serialize this Task to a protobuf message.
 
         The callable, arguments, and proxy are serialized with
-        :data:`wool.__serializer__`.
+        `wool.__serializer__`. The deprecated ``timeout`` field is not
+        written.
 
         :returns:
-            A :class:`protocol.Task` message.
+            A `protocol.Task` message.
         """
         dumps = wool.__serializer__.dumps
         return protocol.Task(
@@ -295,7 +328,6 @@ class Task(Generic[W]):
             caller=str(self.caller) if self.caller else "",
             proxy=dumps(self.proxy),
             proxy_id=str(self.proxy.id),
-            timeout=int(self.timeout) if self.timeout else 0,
             tag=self.tag if self.tag else "",
             runtime_context=(
                 self.runtime_context.to_protobuf() if self.runtime_context else None
@@ -304,13 +336,21 @@ class Task(Generic[W]):
 
 
 # public
+@deprecated(
+    "TaskException is deprecated and will be removed in 0.18; a routine's "
+    "failure is re-raised at the call site; see wool.routine."
+)
 @dataclass
 class TaskException:
-    """Represents an exception that occurred during distributed task execution.
+    """Describe an exception by class name and formatted traceback.
 
-    Captures exception information from remote task execution for proper
-    error reporting and debugging. The exception details are serialized
-    and transmitted back to the calling context.
+    The runtime neither produces nor transports this record; see
+    `wool.routine` for how a routine's failure reaches the caller.
+    Constructing or subclassing it emits a `DeprecationWarning`, as
+    do copying it and unpickling it with pickle protocol 2 or later.
+
+    .. deprecated:: 0.17.1
+       Will be removed in 0.18.
 
     :param type:
         Qualified name of the exception class.

@@ -41,15 +41,14 @@ Instance, class, and static methods are all supported. Decorator order does not 
 - **args / kwargs** — serialized arguments
 - **proxy** — the `WorkerProxyLike` that dispatches it, enbables nested routines
 - **caller** — parent task UUID for nested task tracking, `None` for root tasks
-- **timeout** — execution timeout in seconds
+- **tag** — the routine's definition site (format documented on `Task`)
 
 Tasks are serialized to protobuf for gRPC transmission (`to_protobuf` / `from_protobuf`) using `cloudpickle` for the callable and its arguments.
 
-## Task exceptions
+## Routine exceptions
 
-When a task raises during execution, the exception is captured as a `TaskException` dataclass with two fields:
+An exception raised in a routine is re-raised at the call site; the `wool.routine` docstring states the guarantee. See [Routine execution](../../../../README.md#routine-execution) in the top-level README for how the exception crosses the wire, including the serialization fallbacks, [Caller-side response decoding](../../../../README.md#caller-side-response-decoding) for payloads that arrive differently, and [Exception flow](../worker/README.md#exception-flow) in the worker README for the worker-side failure channels.
 
-- **type** — qualified name of the exception class (e.g., `"ValueError"`)
-- **traceback** — list of formatted traceback lines
+## Deprecated fields
 
-This is set on `task.exception`.
+`Task.timeout`, `Task.exception`, and `TaskException` are deprecated as of 0.17.1 and will be removed in 0.18. The `Task` and `TaskException` docstrings say what replaces each and when each emits a `DeprecationWarning`. `wool.RuntimeContext(dispatch_timeout=...)` is not a replacement for `Task.timeout`: it does not bound execution (see `WorkerConnection.dispatch` for what it bounds).
