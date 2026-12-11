@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import logging
 import socket
 import warnings
 from asyncio import Queue
@@ -36,6 +37,8 @@ from wool.runtime.discovery.base import PredicateFunction
 from wool.runtime.discovery.pool import SubscriberMeta
 from wool.runtime.worker.metadata import WorkerMetadata
 from wool.utilities.afilter import afilter
+
+_log = logging.getLogger(__name__)
 
 
 # public
@@ -613,50 +616,24 @@ class LanDiscovery(Discovery):
             async def _handle_add_service(self, type_: str, name: str):
                 """Fetch a service's info and emit a worker-added event.
 
-                Unresolvable or malformed records are skipped silently
-                so a bad announcement never breaks the event stream.
+                A record that yields no worker is skipped; see
+                `_resolve`.
                 """
-                try:
-                    if not (
-                        service_info := await self.aiozc.async_get_service_info(
-                            type_, name
-                        )
-                    ):
-                        return
-
-                    try:
-                        metadata = _deserialize_metadata(service_info)
-                    except ValueError:
-                        return
-
+                if metadata := await self._resolve(type_, name):
                     self._service_cache[name] = metadata
                     await self._event_queue.put(
                         DiscoveryEvent("worker-added", metadata=metadata)
                     )
-                except Exception:  # pragma: no cover
-                    pass
 
             async def _handle_update_service(self, type_: str, name: str):
                 """Fetch a service's info and emit an update event.
 
                 Updates for untracked services promote to worker-added
-                events. Unresolvable or malformed records are skipped
-                silently so a bad announcement never breaks the event
-                stream.
+                events. A record that yields no worker is skipped, and
+                a tracked worker keeps its last metadata; see
+                `_resolve`.
                 """
-                try:
-                    if not (
-                        service_info := await self.aiozc.async_get_service_info(
-                            type_, name
-                        )
-                    ):
-                        return
-
-                    try:
-                        metadata = _deserialize_metadata(service_info)
-                    except ValueError:
-                        return
-
+                if metadata := await self._resolve(type_, name):
                     if name not in self._service_cache:
                         self._service_cache[name] = metadata
                         await self._event_queue.put(
@@ -667,8 +644,59 @@ class LanDiscovery(Discovery):
                         await self._event_queue.put(
                             DiscoveryEvent("worker-updated", metadata=metadata)
                         )
-                except Exception:  # pragma: no cover
-                    pass
+
+            async def _resolve(self, type_: str, name: str) -> WorkerMetadata | None:
+                """Fetch and decode the worker a service advertises.
+
+                A record that yields no worker is skipped rather than
+                raised, so one bad announcement cannot break the event
+                stream. Each skip is logged once, with the structured
+                fields `_dropped` builds, at a level that fits why the
+                record was skipped:
+
+                - ``unresolvable`` at DEBUG: the lookup returned
+                  nothing. This is expected churn, e.g., a service
+                  caught mid-registration or racing its own removal.
+                - ``malformed`` at WARNING: the record does not decode,
+                  typically because the peer runs an incompatible
+                  version.
+                - ``error`` at ERROR, with a traceback: any other
+                  failure, including a defect in this listener.
+
+                :param type_:
+                    The service type the record was announced under.
+                :param name:
+                    The service name of the record.
+                :returns:
+                    The advertised worker, or ``None`` when the record
+                    is skipped.
+                """
+                try:
+                    service_info = await self.aiozc.async_get_service_info(type_, name)
+                    if not service_info:
+                        _log.debug(
+                            "Skipped unresolvable discovery record %r",
+                            name,
+                            extra=_dropped("unresolvable", name),
+                        )
+                        return None
+                    try:
+                        return _deserialize_metadata(service_info)
+                    except ValueError as error:
+                        _log.warning(
+                            "Skipped malformed discovery record %r: %s",
+                            name,
+                            str(error),
+                            extra=_dropped("malformed", name),
+                        )
+                        return None
+                except Exception:
+                    _log.exception(
+                        "Skipped discovery record %r after an unexpected error",
+                        name,
+                        extra=_dropped("error", name),
+                    )
+                    return None
 
 
 def _split_host_port(address: str) -> Tuple[str, int]:
@@ -811,12 +839,17 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
     version = properties["version"]
 
     if "tags" in properties and properties["tags"]:
-        tags = frozenset(json.loads(properties["tags"]))
+        tags = json.loads(properties["tags"])
+        if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+            raise ValueError("Property tags is not a JSON array of strings")
+        tags = frozenset(tags)
     else:
         tags = frozenset()
 
     if "extra" in properties and properties["extra"]:
         extra = json.loads(properties["extra"])
+        if not isinstance(extra, dict):
+            raise ValueError("Property extra is not a JSON object")
     else:
         extra = {}
 
@@ -869,3 +902,26 @@ def _advertised_address(info: ServiceInfo) -> str:
         if not ipv6.is_link_local:
             return f"[{ipv6}]:{info.port}"
     raise ValueError(f"Service record carries no usable address: {info.name!r}")
+
+
+def _dropped(reason: str, service: str) -> dict[str, str]:
+    """Build the structured log fields for a skipped discovery record.
+
+    The keys are backend-agnostic, so a log pipeline can aggregate
+    skips across discovery backends by reason. The backend and reason
+    name the dimensions of the ``wool.discovery.records_dropped``
+    counter that these skips would feed; the service identifies the
+    record in the log only.
+
+    :param reason:
+        Why the record was skipped.
+    :param service:
+        The service name of the skipped record.
+    :returns:
+        The fields to pass as a log call's ``extra``.
+    """
+    return {
+        "wool.discovery.backend": "lan",
+        "wool.discovery.reason": reason,
+        "wool.discovery.service": service,
+    }
