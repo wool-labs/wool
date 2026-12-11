@@ -2352,10 +2352,10 @@ class TestLanDiscoverySubscriber:
 
         # Assert
         assert event.metadata.uid == uid
-        (warning,) = warned
-        assert link_local.name in str(warning.message)
-        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        assert len(warned) == 1
+        (record,) = _logged(caplog)
         assert record.levelno == logging.WARNING
+        assert link_local.name in record.getMessage()
         assert getattr(record, "wool.discovery.reason") == "link-local"
         assert getattr(record, "wool.discovery.service") == link_local.name
 
@@ -2445,9 +2445,9 @@ class TestLanDiscoverySubscriber:
             An update whose only address is link-local IPv6 is
             announced for that worker, followed by a valid record.
         Then:
-            It should issue a LinkLocalAdvertisementWarning naming the
-            record and yield only the valid worker, rather than
-            promoting the update to worker-added.
+            It should issue a LinkLocalAdvertisementWarning and yield
+            only the valid worker, rather than promoting the update to
+            worker-added.
         """
         # Arrange
         subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
@@ -2464,8 +2464,7 @@ class TestLanDiscoverySubscriber:
         # Assert
         assert event.type == "worker-added"
         assert event.metadata.uid == uid
-        (warning,) = warned
-        assert link_local.name in str(warning.message)
+        assert len(warned) == 1
 
     @pytest.mark.asyncio
     async def test___aiter___should_keep_last_metadata_when_update_only_link_local(
@@ -2610,20 +2609,18 @@ class TestLanDiscoverySubscriber:
             w for w in caught if issubclass(w.category, LinkLocalAdvertisementWarning)
         ]
         assert len(issued) == 1
-        assert link_local.name in str(issued[0].message)
         skips = [
             r
-            for r in caplog.records
-            if r.name == lan.__name__
-            and getattr(r, "wool.discovery.reason", None) == "link-local"
+            for r in _logged(caplog)
+            if getattr(r, "wool.discovery.reason", None) == "link-local"
         ]
         assert len(skips) == 2
 
     @pytest.mark.asyncio
-    async def test___aiter___should_warn_per_record_when_link_local_records_differ(
-        self, subscriber_driver
+    async def test___aiter___should_warn_once_when_link_local_records_differ(
+        self, subscriber_driver, caplog
     ):
-        """Test the default filter reports each distinct record.
+        """Test distinct link-local records share one warning but are each logged.
 
         Given:
             A subscriber being iterated under the default warnings
@@ -2632,10 +2629,12 @@ class TestLanDiscoverySubscriber:
             Two different link-local-only records are announced,
             followed by a valid record.
         Then:
-            It should record one LinkLocalAdvertisementWarning per
-            record, each naming its own record.
+            It should record a single LinkLocalAdvertisementWarning,
+            so the warnings registry does not grow per record, and log
+            one WARNING naming each record.
         """
         # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
         subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
         first = _record(addresses=("fe80::1",))
         second = _record(addresses=("fe80::1",))
@@ -2651,13 +2650,17 @@ class TestLanDiscoverySubscriber:
 
         # Assert
         issued = [
-            str(w.message)
-            for w in caught
-            if issubclass(w.category, LinkLocalAdvertisementWarning)
+            w for w in caught if issubclass(w.category, LinkLocalAdvertisementWarning)
         ]
-        assert len(issued) == 2
-        assert first.name in issued[0]
-        assert second.name in issued[1]
+        assert len(issued) == 1
+        skips = [
+            r.getMessage()
+            for r in _logged(caplog)
+            if getattr(r, "wool.discovery.reason", None) == "link-local"
+        ]
+        assert len(skips) == 2
+        assert first.name in skips[0]
+        assert second.name in skips[1]
 
     @pytest.mark.asyncio
     async def test___aiter___should_yield_to_every_concurrent_iteration(
