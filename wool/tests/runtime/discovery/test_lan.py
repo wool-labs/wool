@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import socket
 import uuid
@@ -144,6 +145,10 @@ class _SubscriberDriver:
         """Withdraw a previously announced service."""
         await self._announce("remove_service", info)
         self._records.pop(info.name, None)
+
+    async def unresolved(self, info: ServiceInfo) -> None:
+        """Announce ``info`` without answering its service-info lookup."""
+        await self._announce("add_service", info)
 
 
 @pytest.fixture
@@ -1793,6 +1798,127 @@ class TestLanDiscoverySubscriber:
 
         # Assert
         assert event.metadata.uid == uid
+
+    @pytest.mark.parametrize("announce", ["added", "updated"])
+    @pytest.mark.asyncio
+    async def test___aiter___should_log_a_warning_when_a_record_is_malformed(
+        self, subscriber_driver, caplog, announce
+    ):
+        """Test a malformed record is reported as a structured warning.
+
+        Given:
+            A subscriber being iterated, and a record missing the
+            properties every worker must advertise.
+        When:
+            The malformed record is announced as a new or changed
+            service, followed by a valid one.
+        Then:
+            It should log one WARNING carrying the backend, the
+            ``malformed`` reason, and the service name as structured
+            fields, and still yield the valid worker.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        malformed = ServiceInfo(
+            _TEST_SERVICE_TYPE,
+            f"{uuid.uuid4()}.{_TEST_SERVICE_TYPE}",
+            addresses=[socket.inet_aton("127.0.0.1")],
+            port=9998,
+            properties={"garbage": "yes"},
+        )
+        uid = uuid.uuid4()
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await getattr(subscriber_driver, announce)(malformed)
+        await subscriber_driver.added(_record(uid))
+        (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == uid
+        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        assert record.levelno == logging.WARNING
+        assert getattr(record, "wool.discovery.backend") == "lan"
+        assert getattr(record, "wool.discovery.reason") == "malformed"
+        assert getattr(record, "wool.discovery.service") == malformed.name
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_log_at_debug_when_a_record_is_unresolvable(
+        self, subscriber_driver, caplog
+    ):
+        """Test an unresolvable announcement is reported as routine churn.
+
+        Given:
+            A subscriber being iterated, and a service whose info
+            lookup returns nothing.
+        When:
+            The service is announced, followed by a valid one.
+        Then:
+            It should log only a DEBUG record with the
+            ``unresolvable`` reason, and still yield the valid worker.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        vanished = _record()
+        uid = uuid.uuid4()
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.unresolved(vanished)
+        await subscriber_driver.added(_record(uid))
+        (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == uid
+        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        assert record.levelno == logging.DEBUG
+        assert getattr(record, "wool.discovery.reason") == "unresolvable"
+        assert getattr(record, "wool.discovery.service") == vanished.name
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_log_the_traceback_when_a_lookup_fails(
+        self, subscriber_driver, caplog, mocker: MockerFixture
+    ):
+        """Test an unexpected failure is reported rather than swallowed.
+
+        Given:
+            A subscriber being iterated, and a service whose info
+            lookup raises an unexpected error.
+        When:
+            The service is announced, followed by a valid one.
+        Then:
+            It should log an ERROR with the ``error`` reason and the
+            failure's traceback, and still yield the valid worker.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        broken = _record()
+        uid = uuid.uuid4()
+        resolve = subscriber_driver.resolve
+
+        def failing(name):
+            if name == broken.name:
+                raise RuntimeError("lookup failed")
+            return resolve(name)
+
+        mocker.patch.object(subscriber_driver, "resolve", side_effect=failing)
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.added(broken)
+        await subscriber_driver.added(_record(uid))
+        (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == uid
+        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        assert record.levelno == logging.ERROR
+        assert getattr(record, "wool.discovery.reason") == "error"
+        assert record.exc_info is not None
+        assert isinstance(record.exc_info[1], RuntimeError)
 
     @pytest.mark.asyncio
     async def test___aiter___should_yield_to_every_concurrent_iteration(
