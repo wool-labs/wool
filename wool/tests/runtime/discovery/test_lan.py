@@ -176,13 +176,21 @@ def subscriber_driver(mocker: MockerFixture):
     return driver
 
 
-def _record(uid=None, *, port=9999, address="127.0.0.1", **properties) -> ServiceInfo:
-    """Build a raw service record advertising ``properties``."""
+def _record(
+    uid=None, *, port=9999, addresses=("127.0.0.1",), **properties
+) -> ServiceInfo:
+    """Build a raw service record advertising ``properties``.
+
+    Each of ``addresses`` is an IPv4 or IPv6 literal, packed in order.
+    """
     uid = uid if uid is not None else uuid.uuid4()
     return ServiceInfo(
         _TEST_SERVICE_TYPE,
         f"{uid}.{_TEST_SERVICE_TYPE}",
-        addresses=[socket.inet_aton(address)],
+        addresses=[
+            socket.inet_pton(socket.AF_INET6 if ":" in a else socket.AF_INET, a)
+            for a in addresses
+        ],
         port=port,
         properties={"pid": "1001", "version": "1.0.0", **properties},
     )
@@ -1290,13 +1298,6 @@ class TestLanDiscoveryPublisher:
             assert publisher.services == {}
             mock_zeroconf.async_register_service.assert_not_called()
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "IPv6-only advertisements are dropped by the V4Only "
-            "deserializer and never reach subscribers; see #239"
-        ),
-    )
     @pytest.mark.asyncio
     async def test_publish_worker_added_with_bracketed_ipv6_bind_host(
         self, worker_factory
@@ -1310,8 +1311,7 @@ class TestLanDiscoveryPublisher:
             The worker is published and the subscriber is iterated
         Then:
             It should yield a worker-added event carrying the worker's
-            bracketed IPv6 address. Expected to fail until the V4Only
-            deserializer surfaces IPv6-only records (see #239).
+            bracketed IPv6 address.
         """
         # Arrange
         publisher = LanDiscovery.Publisher(_TEST_SERVICE_TYPE)
@@ -1702,6 +1702,92 @@ class TestLanDiscoverySubscriber:
         # Act
         collected = asyncio.create_task(_collect(subscriber, 1))
         await subscriber_driver.added(malformed)
+        await subscriber_driver.added(_record(uid))
+        (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == uid
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_yield_a_bracketed_address_when_record_ipv6_only(
+        self, subscriber_driver
+    ):
+        """Test an IPv6-only record surfaces with a dialable address.
+
+        Given:
+            A subscriber being iterated, and a record whose only
+            address is a routable IPv6 address.
+        When:
+            The record is announced.
+        Then:
+            It should yield a worker-added event whose address is the
+            bracketed ``[host]:port`` form.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.added(_record(uid, port=50051, addresses=("fd00::1",)))
+        (event,) = await collected
+
+        # Assert
+        assert event.type == "worker-added"
+        assert event.metadata.uid == uid
+        assert event.metadata.address == "[fd00::1]:50051"
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_prefer_ipv4_when_record_has_both_families(
+        self, subscriber_driver
+    ):
+        """Test a dual-stack record surfaces its IPv4 address.
+
+        Given:
+            A subscriber being iterated, and a record listing an IPv6
+            address ahead of an IPv4 address.
+        When:
+            The record is announced.
+        Then:
+            It should yield a worker-added event carrying the IPv4
+            address.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.added(
+            _record(uid, port=50051, addresses=("fd00::1", "10.0.0.5"))
+        )
+        (event,) = await collected
+
+        # Assert
+        assert event.metadata.address == "10.0.0.5:50051"
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_skip_a_record_when_no_address(
+        self, subscriber_driver
+    ):
+        """Test an address-less record does not break the stream.
+
+        Given:
+            A subscriber being iterated, and a record that carries no
+            address at all.
+        When:
+            The address-less record is announced, followed by a valid
+            one.
+        Then:
+            It should yield only the valid worker.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.added(_record(addresses=()))
         await subscriber_driver.added(_record(uid))
         (event,) = await collected
 

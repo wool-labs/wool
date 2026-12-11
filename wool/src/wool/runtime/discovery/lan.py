@@ -785,7 +785,8 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
     :returns:
         WorkerMetadata instance.
     :raises ValueError:
-        If required fields are missing or invalid JSON.
+        If required fields are missing or invalid JSON, or the record
+        carries no usable address.
     """
     properties = info.decoded_properties
     if missing := {"pid", "version"} - set(k for k, v in properties.items() if v):
@@ -821,10 +822,9 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
     service_name = info.name
     uid_str = service_name.split(".")[0]
 
-    ip = info.ip_addresses_by_version(IPVersion.V4Only)[0]
     return WorkerMetadata(
         uid=UUID(uid_str),
-        address=f"{ip}:{info.port}",
+        address=_advertised_address(info),
         pid=pid,
         version=version,
         tags=tags,
@@ -832,3 +832,28 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
         secure=secure,
         identity=identity,
     )
+
+
+def _advertised_address(info: ServiceInfo) -> str:
+    """Select the dialable ``host:port`` address a record advertises.
+
+    The first IPv4 address wins. A record without one falls back to
+    its first IPv6 address that is not link-local, bracketed as
+    ``[host]:port`` so the result still splits into host and port. A
+    link-local IPv6 address is never selected: it is dialable only
+    with a zone index, which the record does not carry.
+
+    :param info:
+        The resolved service record.
+    :returns:
+        The address to dial the advertised worker at.
+    :raises ValueError:
+        If the record carries no IPv4 address and no IPv6 address that
+        is not link-local.
+    """
+    if ipv4 := info.ip_addresses_by_version(IPVersion.V4Only):
+        return f"{ipv4[0]}:{info.port}"
+    for ipv6 in info.ip_addresses_by_version(IPVersion.V6Only):
+        if not ipv6.is_link_local:
+            return f"[{ipv6}]:{info.port}"
+    raise ValueError(f"Service record carries no usable address: {info.name!r}")
