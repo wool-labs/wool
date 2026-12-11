@@ -24,7 +24,7 @@ class WorkerMetadata:
         Unique identifier for the worker instance (UUID).
     :param address:
         gRPC target address (e.g., ``"host:port"``,
-        ``"unix:path"``).
+        ``"[host]:port"`` for IPv6, ``"unix:path"``).
     :param pid:
         Process ID of the worker.
     :param version:
