@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import socket
+import traceback
 import uuid
 import warnings
 from types import MappingProxyType
@@ -2185,21 +2186,25 @@ class TestLanDiscoverySubscriber:
         assert getattr(record, "wool.discovery.service") == skipped.name
         assert (record.exc_info is not None) == (reason == "error")
 
+    @pytest.mark.parametrize("announce", ["added", "updated"])
     @pytest.mark.asyncio
     async def test___aiter___should_warn_and_skip_when_record_only_link_local(
-        self, subscriber_driver, caplog
+        self, subscriber_driver, caplog, announce
     ):
         """Test a link-local-only record is reported and skipped.
 
         Given:
-            A subscriber being iterated, and a record whose only
-            address is a link-local IPv6 address.
+            A subscriber being iterated that has seen no record for a
+            worker, and a record for it whose only address is a
+            link-local IPv6 address.
         When:
-            The record is announced, followed by a valid one.
+            The record is announced as a new or changed service,
+            followed by a valid one.
         Then:
-            It should issue a LinkLocalAdvertisementWarning naming the
-            record, log a WARNING with the ``link-local`` reason, and
-            yield only the valid worker.
+            It should issue a LinkLocalAdvertisementWarning, log a
+            WARNING naming the record with the ``link-local`` reason,
+            and yield only the valid worker as worker-added, rather
+            than promoting the skipped update.
         """
         # Arrange
         caplog.set_level(logging.DEBUG, logger=lan.__name__)
@@ -2210,11 +2215,12 @@ class TestLanDiscoverySubscriber:
         # Act
         with pytest.warns(LinkLocalAdvertisementWarning) as warned:
             collected = asyncio.create_task(_collect(subscriber, 1))
-            await subscriber_driver.added(link_local)
+            await getattr(subscriber_driver, announce)(link_local)
             await subscriber_driver.added(_record(uid))
             (event,) = await collected
 
         # Assert
+        assert event.type == "worker-added"
         assert event.metadata.uid == uid
         assert len(warned) == 1
         (record,) = _logged(caplog)
@@ -2260,6 +2266,42 @@ class TestLanDiscoverySubscriber:
             with pytest.raises(LinkLocalAdvertisementWarning, match=link_local.name):
                 await collected
 
+    @pytest.mark.asyncio
+    async def test___aiter___should_raise_link_local_warning_without_listener_frames(
+        self, subscriber_driver
+    ):
+        """Test the escalated warning does not carry the listener's frames.
+
+        Given:
+            A subscriber being iterated under a warnings filter that
+            escalates LinkLocalAdvertisementWarning to an error.
+        When:
+            A record whose only address is link-local IPv6 is
+            announced, and the iteration raises the warning.
+        Then:
+            Its traceback should run through the iteration but not
+            through the listener frame that queued it, so a caller
+            holding the warning does not keep the listener alive.
+        """
+        # Arrange
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", LinkLocalAdvertisementWarning)
+            collected = asyncio.create_task(_collect(subscriber, 1))
+
+            # Act
+            await subscriber_driver.added(_record(addresses=("fe80::1",)))
+            with pytest.raises(LinkLocalAdvertisementWarning) as raised:
+                await collected
+
+        # Assert
+        frames = [
+            frame.name for frame in traceback.extract_tb(raised.value.__traceback__)
+        ]
+        assert "_event_stream" in frames
+        assert "_resolve" not in frames
+
     @pytest.mark.parametrize(
         ("addresses", "expected"),
         [
@@ -2301,40 +2343,6 @@ class TestLanDiscoverySubscriber:
         assert not [
             w for w in caught if issubclass(w.category, LinkLocalAdvertisementWarning)
         ]
-
-    @pytest.mark.asyncio
-    async def test___aiter___should_warn_and_skip_when_update_only_link_local(
-        self, subscriber_driver
-    ):
-        """Test a link-local-only update for an untracked worker is skipped.
-
-        Given:
-            A subscriber being iterated that has seen no record for a
-            worker.
-        When:
-            An update whose only address is link-local IPv6 is
-            announced for that worker, followed by a valid record.
-        Then:
-            It should issue a LinkLocalAdvertisementWarning and yield
-            only the valid worker, rather than promoting the update to
-            worker-added.
-        """
-        # Arrange
-        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        link_local = _record(addresses=("fe80::1",))
-        uid = uuid.uuid4()
-
-        # Act
-        with pytest.warns(LinkLocalAdvertisementWarning) as warned:
-            collected = asyncio.create_task(_collect(subscriber, 1))
-            await subscriber_driver.updated(link_local)
-            await subscriber_driver.added(_record(uid))
-            (event,) = await collected
-
-        # Assert
-        assert event.type == "worker-added"
-        assert event.metadata.uid == uid
-        assert len(warned) == 1
 
     @pytest.mark.asyncio
     async def test___aiter___should_keep_last_metadata_when_update_only_link_local(
