@@ -238,6 +238,11 @@ async def _collect(subscriber, count, *, timeout=2.0):
     return events
 
 
+def _logged(caplog) -> list[logging.LogRecord]:
+    """Return the records the LAN discovery module logged."""
+    return [r for r in caplog.records if r.name == lan.__name__]
+
+
 @pytest.fixture
 def mock_route_probe(mocker: MockerFixture):
     """Patches the UDP probe socket with a deterministic routable IP.
@@ -275,13 +280,7 @@ def _unresolvable_lookup(name: str) -> ServiceInfo | None:
 
 def _malformed_lookup(name: str) -> ServiceInfo | None:
     """Answer a service-info lookup with a record whose pid does not parse."""
-    return ServiceInfo(
-        _TEST_SERVICE_TYPE,
-        name,
-        addresses=[socket.inet_aton("127.0.0.1")],
-        port=9999,
-        properties={"pid": "not-a-pid", "version": "2.0.0"},
-    )
+    return _record(uuid.UUID(name.split(".")[0]), pid="not-a-pid", version="2.0.0")
 
 
 def _failing_lookup(name: str) -> ServiceInfo | None:
@@ -1879,37 +1878,43 @@ class TestLanDiscoverySubscriber:
         assert event.metadata.uid == uid
 
     @pytest.mark.asyncio
-    async def test___aiter___should_skip_a_malformed_record(self, subscriber_driver):
-        """Test an unparsable announcement does not break the stream.
+    @pytest.mark.parametrize("announce", ["added", "updated"])
+    async def test___aiter___should_skip_and_log_a_malformed_record(
+        self, subscriber_driver, caplog, announce
+    ):
+        """Test an unparsable announcement is reported without breaking the stream.
 
         Given:
             A subscriber being iterated, and a record missing the
             properties every worker must advertise.
         When:
-            The malformed record is announced, followed by a valid one.
+            The malformed record is announced as a new or changed
+            service, followed by a valid one.
         Then:
             It should yield only the valid worker, so one bad
-            announcement cannot stall discovery for the rest.
+            announcement cannot stall discovery for the rest, and log
+            one WARNING carrying the backend, the ``malformed`` reason,
+            and the service name as structured fields.
         """
         # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
         subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        malformed = ServiceInfo(
-            _TEST_SERVICE_TYPE,
-            f"{uuid.uuid4()}.{_TEST_SERVICE_TYPE}",
-            addresses=[socket.inet_aton("127.0.0.1")],
-            port=9998,
-            properties={"garbage": "yes"},
-        )
+        malformed = _record(port=9998, pid=None, version=None, garbage="yes")
         uid = uuid.uuid4()
 
         # Act
         collected = asyncio.create_task(_collect(subscriber, 1))
-        await subscriber_driver.added(malformed)
+        await getattr(subscriber_driver, announce)(malformed)
         await subscriber_driver.added(_record(uid))
         (event,) = await collected
 
         # Assert
         assert event.metadata.uid == uid
+        (record,) = _logged(caplog)
+        assert record.levelno == logging.WARNING
+        assert getattr(record, "wool.discovery.backend") == "lan"
+        assert getattr(record, "wool.discovery.reason") == "malformed"
+        assert getattr(record, "wool.discovery.service") == malformed.name
 
     @pytest.mark.asyncio
     async def test___aiter___should_yield_a_bracketed_address_when_record_ipv6_only(
@@ -2130,7 +2135,7 @@ class TestLanDiscoverySubscriber:
         assert dropped.type == "worker-dropped"
         assert dropped.metadata == added.metadata
         assert dropped.metadata.version == "1.0.0"
-        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        (record,) = _logged(caplog)
         assert record.levelno == level
         assert getattr(record, "wool.discovery.backend") == "lan"
         assert getattr(record, "wool.discovery.reason") == reason
@@ -2195,7 +2200,7 @@ class TestLanDiscoverySubscriber:
 
         # Assert
         assert event.metadata.uid == good
-        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        (record,) = _logged(caplog)
         assert record.levelno == logging.WARNING
         assert getattr(record, "wool.discovery.reason") == "malformed"
         assert getattr(record, "wool.discovery.service") == bad.name
@@ -2237,51 +2242,7 @@ class TestLanDiscoverySubscriber:
             "worker-dropped",
         ]
         assert events[0].metadata.tags == frozenset({"gpu"})
-        assert [r for r in caplog.records if r.name == lan.__name__] == []
-
-    @pytest.mark.parametrize("announce", ["added", "updated"])
-    @pytest.mark.asyncio
-    async def test___aiter___should_log_a_warning_when_a_record_is_malformed(
-        self, subscriber_driver, caplog, announce
-    ):
-        """Test a malformed record is reported as a structured warning.
-
-        Given:
-            A subscriber being iterated, and a record missing the
-            properties every worker must advertise.
-        When:
-            The malformed record is announced as a new or changed
-            service, followed by a valid one.
-        Then:
-            It should log one WARNING carrying the backend, the
-            ``malformed`` reason, and the service name as structured
-            fields, and still yield the valid worker.
-        """
-        # Arrange
-        caplog.set_level(logging.DEBUG, logger=lan.__name__)
-        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        malformed = ServiceInfo(
-            _TEST_SERVICE_TYPE,
-            f"{uuid.uuid4()}.{_TEST_SERVICE_TYPE}",
-            addresses=[socket.inet_aton("127.0.0.1")],
-            port=9998,
-            properties={"garbage": "yes"},
-        )
-        uid = uuid.uuid4()
-
-        # Act
-        collected = asyncio.create_task(_collect(subscriber, 1))
-        await getattr(subscriber_driver, announce)(malformed)
-        await subscriber_driver.added(_record(uid))
-        (event,) = await collected
-
-        # Assert
-        assert event.metadata.uid == uid
-        (record,) = [r for r in caplog.records if r.name == lan.__name__]
-        assert record.levelno == logging.WARNING
-        assert getattr(record, "wool.discovery.backend") == "lan"
-        assert getattr(record, "wool.discovery.reason") == "malformed"
-        assert getattr(record, "wool.discovery.service") == malformed.name
+        assert _logged(caplog) == []
 
     @pytest.mark.asyncio
     async def test___aiter___should_log_at_debug_when_a_record_is_unresolvable(
@@ -2312,7 +2273,7 @@ class TestLanDiscoverySubscriber:
 
         # Assert
         assert event.metadata.uid == uid
-        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        (record,) = _logged(caplog)
         assert record.levelno == logging.DEBUG
         assert getattr(record, "wool.discovery.reason") == "unresolvable"
         assert getattr(record, "wool.discovery.service") == vanished.name
@@ -2354,7 +2315,7 @@ class TestLanDiscoverySubscriber:
 
         # Assert
         assert event.metadata.uid == uid
-        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        (record,) = _logged(caplog)
         assert record.levelno == logging.ERROR
         assert getattr(record, "wool.discovery.reason") == "error"
         assert record.exc_info is not None
