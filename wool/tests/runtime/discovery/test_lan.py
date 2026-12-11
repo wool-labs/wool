@@ -274,6 +274,27 @@ def _addresses_with_routable_ipv6_only(draw):
     return [*others[:index], draw(_routable_ipv6), *others[index:]]
 
 
+def _unresolvable_lookup(name: str) -> ServiceInfo | None:
+    """Answer a service-info lookup with nothing, as a vanished peer would."""
+    return None
+
+
+def _malformed_lookup(name: str) -> ServiceInfo | None:
+    """Answer a service-info lookup with a record whose pid does not parse."""
+    return ServiceInfo(
+        _TEST_SERVICE_TYPE,
+        name,
+        addresses=[socket.inet_aton("127.0.0.1")],
+        port=9999,
+        properties={"pid": "not-a-pid", "version": "2.0.0"},
+    )
+
+
+def _failing_lookup(name: str) -> ServiceInfo | None:
+    """Fail a service-info lookup with an unexpected error."""
+    raise RuntimeError("lookup failed")
+
+
 class TestLanDiscovery:
     """Tests for LanDiscovery class.
 
@@ -1984,6 +2005,162 @@ class TestLanDiscoverySubscriber:
 
         # Assert
         assert event.metadata.uid == uid
+
+    @pytest.mark.parametrize(
+        ("lookup", "level", "reason"),
+        [
+            (_unresolvable_lookup, logging.DEBUG, "unresolvable"),
+            (_malformed_lookup, logging.WARNING, "malformed"),
+            (_failing_lookup, logging.ERROR, "error"),
+        ],
+        ids=["unresolvable", "malformed", "error"],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_keep_last_metadata_when_an_update_is_skipped(
+        self, subscriber_driver, caplog, mocker: MockerFixture, lookup, level, reason
+    ):
+        """Test a skipped update leaves a tracked worker as it was.
+
+        Given:
+            A subscriber that has already yielded a worker-added event
+            for a record, and a re-announcement of that record whose
+            lookup is unresolvable, malformed, or fails unexpectedly.
+        When:
+            The re-announcement arrives, and the record is then
+            withdrawn.
+        Then:
+            It should log one record at the level the skip reason
+            calls for, yield no worker-updated event, and yield a
+            worker-dropped event carrying the originally added
+            metadata.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+        original = _record(uid, version="1.0.0")
+        collected = asyncio.create_task(_collect(subscriber, 2))
+        await subscriber_driver.added(original)
+        mocker.patch.object(subscriber_driver, "resolve", side_effect=lookup)
+
+        # Act
+        await subscriber_driver.updated(_record(uid, version="2.0.0"))
+        await subscriber_driver.removed(original)
+        added, dropped = await collected
+
+        # Assert
+        assert added.type == "worker-added"
+        assert dropped.type == "worker-dropped"
+        assert dropped.metadata == added.metadata
+        assert dropped.metadata.version == "1.0.0"
+        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        assert record.levelno == level
+        assert getattr(record, "wool.discovery.backend") == "lan"
+        assert getattr(record, "wool.discovery.reason") == reason
+        assert getattr(record, "wool.discovery.service") == original.name
+
+    @pytest.mark.parametrize(
+        ("uid", "properties"),
+        [
+            (None, {"pid": "not-a-pid"}),
+            (None, {"tags": "[unterminated"}),
+            (None, {"extra": "{unterminated"}),
+            ("not-a-uuid", {}),
+            (None, {"tags": "5"}),
+            (None, {"tags": '"ab"'}),
+            (None, {"tags": "[[1]]"}),
+            (None, {"tags": "[1, 2]"}),
+            (None, {"extra": "[1, 2]"}),
+            (None, {"extra": '"s"'}),
+        ],
+        ids=[
+            "non-int-pid",
+            "invalid-tags-json",
+            "invalid-extra-json",
+            "non-uuid-name",
+            "tags-number",
+            "tags-string",
+            "tags-nested",
+            "tags-non-string",
+            "extra-list",
+            "extra-string",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test___aiter___should_log_malformed_when_a_property_fails_to_parse(
+        self, subscriber_driver, caplog, uid, properties
+    ):
+        """Test an unparsable property value is classified as malformed.
+
+        Given:
+            A subscriber being iterated, and a record carrying every
+            required property but one value that fails to parse: a
+            non-integer pid, tags or extra that is not JSON of the
+            expected shape, or a service name that does not start
+            with a UUID.
+        When:
+            The record is announced, followed by a valid one.
+        Then:
+            It should log one WARNING with the ``malformed`` reason
+            and no traceback, and still yield the valid worker.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        bad = _record(uid, **properties)
+        good = uuid.uuid4()
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        await subscriber_driver.added(bad)
+        await subscriber_driver.added(_record(good))
+        (event,) = await collected
+
+        # Assert
+        assert event.metadata.uid == good
+        (record,) = [r for r in caplog.records if r.name == lan.__name__]
+        assert record.levelno == logging.WARNING
+        assert getattr(record, "wool.discovery.reason") == "malformed"
+        assert getattr(record, "wool.discovery.service") == bad.name
+        assert record.exc_info is None
+
+    @pytest.mark.asyncio
+    async def test___aiter___should_log_nothing_when_records_decode(
+        self, subscriber_driver, caplog
+    ):
+        """Test a record that decodes leaves no trace on the LAN logger.
+
+        Given:
+            A subscriber being iterated, and a valid record carrying
+            tags and extra properties.
+        When:
+            The record is added, updated, and withdrawn.
+        Then:
+            It should yield worker-added, worker-updated, and
+            worker-dropped events and log nothing on the LAN
+            discovery logger at any level.
+        """
+        # Arrange
+        caplog.set_level(logging.DEBUG, logger=lan.__name__)
+        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
+        uid = uuid.uuid4()
+        record = _record(uid, tags='["gpu"]', extra='{"zone": "a"}')
+
+        # Act
+        collected = asyncio.create_task(_collect(subscriber, 3))
+        await subscriber_driver.added(record)
+        await subscriber_driver.updated(_record(uid, version="2.0.0"))
+        await subscriber_driver.removed(record)
+        events = await collected
+
+        # Assert
+        assert [e.type for e in events] == [
+            "worker-added",
+            "worker-updated",
+            "worker-dropped",
+        ]
+        assert events[0].metadata.tags == frozenset({"gpu"})
+        assert [r for r in caplog.records if r.name == lan.__name__] == []
 
     @pytest.mark.parametrize("announce", ["added", "updated"])
     @pytest.mark.asyncio

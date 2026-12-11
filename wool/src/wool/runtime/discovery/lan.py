@@ -870,12 +870,17 @@ def _deserialize_metadata(info: ServiceInfo) -> WorkerMetadata:
     version = properties["version"]
 
     if "tags" in properties and properties["tags"]:
-        tags = frozenset(json.loads(properties["tags"]))
+        tags = json.loads(properties["tags"])
+        if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+            raise ValueError("Property tags is not a JSON array of strings")
+        tags = frozenset(tags)
     else:
         tags = frozenset()
 
     if "extra" in properties and properties["extra"]:
         extra = json.loads(properties["extra"])
+        if not isinstance(extra, dict):
+            raise ValueError("Property extra is not a JSON object")
     else:
         extra = {}
 
