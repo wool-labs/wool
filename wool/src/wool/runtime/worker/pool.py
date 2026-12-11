@@ -361,14 +361,16 @@ class WorkerPool:
 
         from wool.runtime.discovery.lan import LanDiscovery
 
-        async with WorkerPool(discovery=LanDiscovery()):
+        async with WorkerPool(discovery=LanDiscovery("my-namespace")):
             result = await task()
 
     **Filtered discovery:**
 
     .. code-block:: python
 
-        discovery = LanDiscovery().subscribe(filter=lambda w: "production" in w.tags)
+        discovery = LanDiscovery("my-namespace").subscribe(
+            filter=lambda w: "production" in w.tags
+        )
         async with WorkerPool(discovery=discovery):
             result = await task()
 
@@ -377,7 +379,7 @@ class WorkerPool:
     .. code-block:: python
 
         # Spawn local workers AND discover remote workers
-        async with WorkerPool(spawn=4, discovery=LanDiscovery()):
+        async with WorkerPool(spawn=4, discovery=LanDiscovery("my-namespace")):
             result = await task()
 
     **Custom load balancer:**
