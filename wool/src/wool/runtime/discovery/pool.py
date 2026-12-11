@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
 from typing import AsyncIterator
 from typing import Callable
+from typing import Final
 
 from wool.runtime.discovery import __subscriber_pool__
 from wool.runtime.discovery.base import DiscoveryEvent
@@ -170,6 +173,104 @@ def install_subscriber_pool() -> ResourcePool[Any]:
     return pool
 
 
+class _BindReadiness:
+    """Report when every subscription an iteration started has bound.
+
+    A discovery iteration has no way to say that its bind succeeded:
+    over an empty namespace a healthy subscription yields nothing and
+    raises nothing. This is the seam that says it, for whoever runs the
+    iteration, without a member on `~wool.DiscoverySubscriberLike`.
+
+    The runner publishes an instance through `_bind_readiness` in the
+    context of the task iterating, and arms it once that task has taken
+    its first step. Each `_Subscription` iteration that starts in the
+    task claims it once it holds its shared subscription, which is in
+    its own first step unless acquiring it has to wait, so arming finds
+    every claim a subscriber reaching a `_Subscription` without
+    suspending can make. The future resolves once it is armed and every
+    claim is released, or once the runner calls `end`.
+
+    A claim is released by a bind that succeeded, or by its iteration
+    ending. A bind that fails does not release it from the fanout:
+    the failure reaches the runner by the iteration raising it, and the
+    iteration releases its claim only in the same step that raises it
+    onward, so a runner that lets the failure propagate has ended by the
+    time the release wakes anyone, and reads the failure rather than a
+    healthy subscription. A runner that catches the failure and carries
+    on is released all the same, and is never left waiting.
+
+    .. rubric:: Implementation notes
+
+    A subscriber that suspends before it reaches a `_Subscription`, or
+    one built without `SubscriberMeta`, makes no claim, so the future
+    resolves on arming alone. Neither does an iteration whose
+    acquisition waits, behind another subscription's teardown under the
+    pool's lock: it is claimed only once acquired, so it degrades the
+    same way rather than holding the runner on that teardown. Waiting on
+    the future is therefore bounded by the iterating task's first step
+    and by binds already under way, and never by a claim nobody will
+    release.
+    """
+
+    def __init__(self) -> None:
+        self._future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._claims = 0
+        self._armed = False
+
+    @property
+    def future(self) -> asyncio.Future[None]:
+        """The future resolved when the readiness settles; see `_BindReadiness`."""
+        return self._future
+
+    def arm(self) -> None:
+        """Mark the iterating task's first step as taken."""
+        self._armed = True
+        self._settle()
+
+    def claim(self) -> Callable[[], None]:
+        """Register a bind in progress.
+
+        :returns:
+            A callable releasing the claim; calls after the first do
+            nothing.
+        """
+        self._claims += 1
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._claims -= 1
+                self._settle()
+
+        return release
+
+    def end(self) -> None:
+        """Resolve the future whatever is outstanding.
+
+        Correct once the iterating task has ended: no bind it started can
+        still be under way, and a waiter then reads how the task ended
+        rather than waiting on claims.
+        """
+        if not self._future.done():
+            self._future.set_result(None)
+
+    def _settle(self) -> None:
+        if self._armed and not self._claims and not self._future.done():
+            self._future.set_result(None)
+
+
+#: The readiness the iterating task's runner is waiting on, if any. Set
+#: by that task itself, so it reaches the task and every task created in
+#: its context (e.g., a shared fanout's pull tasks), some of which may
+#: outlive the run. A claim made there against a readiness that has
+#: already resolved does nothing.
+_bind_readiness: Final[ContextVar[_BindReadiness | None]] = ContextVar(
+    "_bind_readiness", default=None
+)
+
+
 def _reconstruct(cls: type, args: tuple, kwargs: dict) -> Any:
     """Call ``cls(*args, **kwargs)`` to rebuild a pickled subscription."""
     return cls(*args, **kwargs)
@@ -186,6 +287,9 @@ class _Subscription:
     ``worker-added`` for every worker the shared source has already
     discovered, so no ``worker-dropped`` reaches it ahead of the
     ``worker-added`` it drops.
+
+    An iteration started under a `_BindReadiness` claims it; see
+    `_BindReadiness` for when the claim is released.
 
     An iteration that stops being pulled while a peer keeps pulling
     accumulates events without bound; see
@@ -229,26 +333,41 @@ class _Subscription:
         :raises RuntimeError:
             If the calling context has no subscriber pool installed.
         """
-        pool = __subscriber_pool__.get()
-        if pool is None:
-            raise RuntimeError("subscriber pool not initialised")
-        async with pool.get(self._key) as resource:
-            # Annotated here rather than on the `as` target, where it
-            # would parse as the block's body; the pool is typed `Any`.
-            pooled: _PooledSubscriber = resource
-            # Primed with the current workers — see the replay
-            # guarantee in the class docstring.
-            consumer = pooled.fanout.consumer(
-                DiscoveryEvent("worker-added", metadata=metadata)
-                for metadata in list(pooled.workers.values())
-            )
-            async for event in consumer:
-                uid = str(event.metadata.uid)
-                if event.type in ("worker-added", "worker-updated"):
-                    pooled.workers[uid] = event.metadata
-                elif event.type == "worker-dropped":
-                    pooled.workers.pop(uid, None)
-                yield event
+        readiness = _bind_readiness.get()
+        release = None
+        try:
+            pool = __subscriber_pool__.get()
+            if pool is None:
+                raise RuntimeError("subscriber pool not initialised")
+            async with pool.get(self._key) as resource:
+                # Claimed once acquired; see `_BindReadiness`.
+                if readiness is not None:
+                    release = readiness.claim()
+                # Annotated here rather than on the `as` target, where it
+                # would parse as the block's body; the pool is typed `Any`.
+                pooled: _PooledSubscriber = resource
+                # Primed with the current workers — see the replay
+                # guarantee in the class docstring.
+                consumer = pooled.fanout.consumer(
+                    DiscoveryEvent("worker-added", metadata=metadata)
+                    for metadata in list(pooled.workers.values())
+                )
+                # Released by a clean first step. A closed fanout is left to
+                # the `finally`, so the release cannot precede its failure
+                # leaving this iteration; see `_BindReadiness`.
+                if release is not None and not pooled.fanout.closed:
+                    pooled.fanout.add_first_step_callback(release)
+                async for event in consumer:
+                    uid = str(event.metadata.uid)
+                    if event.type in ("worker-added", "worker-updated"):
+                        pooled.workers[uid] = event.metadata
+                    elif event.type == "worker-dropped":
+                        pooled.workers.pop(uid, None)
+                    yield event
+        finally:
+            # Released however the iteration ended; see `_BindReadiness`.
+            if release is not None:
+                release()
 
     def __reduce__(self) -> tuple:
         """Reduce to a rebuild of the construction this wraps.
