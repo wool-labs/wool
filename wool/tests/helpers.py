@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from typing import NamedTuple
 
+import pytest
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
@@ -35,6 +36,12 @@ planted_tasks: list[asyncio.Task] = []
 
 #: The running loop `record_peer_loop` last published.
 peer_loop: asyncio.AbstractEventLoop | None = None
+
+#: Skips a test on an interpreter without `asyncio.eager_task_factory`.
+requires_eager_tasks = pytest.mark.skipif(
+    not hasattr(asyncio, "eager_task_factory"),
+    reason="eager task factories need Python 3.12",
+)
 
 #: SANs covering the loopback addresses test workers bind to.
 LOOPBACK_SANS = (
@@ -236,6 +243,18 @@ def scoped_context() -> Generator[None]:
     disarms; it is retained as a no-op scope around chain mutations.
     """
     yield
+
+
+@contextmanager
+def eager_tasks() -> Generator[None]:
+    """Run the current loop's tasks eagerly, restoring its factory after."""
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        yield
+    finally:
+        loop.set_task_factory(previous)
 
 
 def context_is_unarmed() -> bool:

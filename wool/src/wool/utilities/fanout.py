@@ -6,6 +6,7 @@ import weakref
 from typing import AsyncGenerator
 from typing import AsyncIterable
 from typing import AsyncIterator
+from typing import Callable
 from typing import Final
 from typing import Generic
 from typing import Iterable
@@ -41,6 +42,11 @@ class Fanout(Generic[T]):
     whichever consumer happened to be pulling, and the rest would end as
     though the source had simply run out.
 
+    Whether the source has started cleanly is the one fact about it no
+    item reports: a source that has started, found nothing to send, and
+    suspended looks the same from outside as one that has not started.
+    `add_first_step_callback` reports it.
+
     :param source:
         The async iterable to multicast. It is iterated once, however
         many consumers there are.
@@ -72,6 +78,43 @@ class Fanout(Generic[T]):
         #: consumer that has just woken, so what it does next never
         #: depends on the order two wake-ups happened to run in.
         self._closed = False
+        #: Resolved by a clean first step and never handed out, so no
+        #: holder can cancel or resolve it for the others. Built on first
+        #: use, because a future belongs to a loop and this container is
+        #: built before one may be running.
+        self._clean_first_step: asyncio.Future[None] | None = None
+
+    @property
+    def closed(self) -> bool:
+        """Whether the source is done, by exhaustion, failure, or cleanup."""
+        return self._closed
+
+    def add_first_step_callback(self, callback: Callable[[], object]) -> None:
+        """Call ``callback`` once the source's first step has run cleanly.
+
+        The first step is the first pull running the source once, i.e.,
+        to its first suspension, its first item, or its end. ``callback``
+        runs after that step when it did not fail, and at most once. A
+        source that fails there never runs it: its consumers raise the
+        failure instead, and the failure is the answer a caller waiting
+        on this wants. A container cleaned up before its first pull ran
+        never runs it either. A callback added after a clean first step
+        runs on a later turn of the loop, whatever the source has done
+        since.
+
+        Registering neither starts a pull nor waits for one, and nothing
+        about a failure or a cleanup reports back here, so a caller
+        bounds its wait by something that ends with its own consumer's
+        iteration, which raises the failure or ends with the container.
+
+        For a source that does its setup synchronously before it first
+        suspends, the callback running means that setup succeeded. A
+        source that suspends first runs it having set up nothing.
+
+        :param callback:
+            Called with no arguments; its return value is ignored.
+        """
+        self._first_step().add_done_callback(lambda _: callback())
 
     def consumer(self, prime: Iterable[T] = ()) -> FanoutConsumer[T]:
         """Create a new independent consumer, optionally primed.
@@ -205,11 +248,19 @@ class Fanout(Generic[T]):
         running, so the item it was fetching still reaches every queue.
         Callers hold `_lock`, so at most one pull is ever outstanding.
         """
-        if self._iterator is None:
+        # Only the first pull finds no iterator: `cleanup` clears it,
+        # but closes the container first, and no consumer pulls from a
+        # closed one.
+        first = self._iterator is None
+        if first:
             self._iterator = aiter(self._source)
         pull = self._pull
         if pull is None or pull.done():
             pull = self._pull = asyncio.ensure_future(self._pull_one())
+            if first:
+                # Scheduled behind the pull's first step, so it runs once
+                # the source has been stepped; see `_settle_stepped`.
+                asyncio.get_running_loop().call_soon(self._settle_stepped, pull)
         try:
             # `wait` rather than awaiting the task: it never cancels what
             # it waits on and never raises that task's outcome, so a
@@ -218,6 +269,36 @@ class Fanout(Generic[T]):
         finally:
             if self._pull is pull and pull.done():
                 self._pull = None
+
+    def _first_step(self) -> asyncio.Future[None]:
+        """Return the future a clean first step resolves, building it once."""
+        if self._clean_first_step is None:
+            self._clean_first_step = asyncio.get_running_loop().create_future()
+        return self._clean_first_step
+
+    def _settle_stepped(self, pull: asyncio.Future[None]) -> None:
+        """Run the first-step callbacks if the first pull stepped the source cleanly.
+
+        :param pull:
+            The first pull's task.
+
+        .. rubric:: Implementation notes
+
+        Run as a callback scheduled the moment the first pull's task is
+        created. A new task schedules its first step with `call_soon`,
+        and the loop runs those callbacks in the order they were
+        scheduled, so this runs after that step; under an eager task
+        factory the step has already run inside `ensure_future`. Either
+        way the source has been run to its first suspension, and a
+        failure there has been recorded by `_fail` in the same step. A
+        pull cancelled before it ran never stepped the source, so it
+        resolves nothing.
+        """
+        if self._failure is not None or pull.cancelled():
+            return
+        stepped = self._first_step()
+        if not stepped.done():
+            stepped.set_result(None)
 
     async def _pull_one(self) -> None:
         """Pull one item from the shared source and fan it out.
@@ -305,7 +386,7 @@ class FanoutConsumer(Generic[T]):
                 # A settled source stays settled — checked before the
                 # pull, because an iterator closed by its own exception
                 # reports ordinary exhaustion.
-                if fanout._closed:
+                if fanout.closed:
                     fanout._end()
                 await fanout._pull_once()
 
