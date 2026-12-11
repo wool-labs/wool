@@ -26,11 +26,14 @@ class WoolWarning(Warning):
     """Base class for Wool-domain warnings.
 
     Filtering on `WoolWarning` matches every Wool warning category
-    with a single filter — for example, promoting all of them to
-    errors::
+    with a single filter, e.g., promoting all of them to errors::
 
         import warnings
         import wool
 
         warnings.filterwarnings("error", category=wool.WoolWarning)
+
+    Some categories are triggered by a remote peer rather than by local
+    configuration, e.g., `~wool.LinkLocalAdvertisementWarning`; read a
+    category's documentation before escalating it.
     """

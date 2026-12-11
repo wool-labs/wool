@@ -123,7 +123,7 @@ async with LanDiscovery("my-namespace").publisher as publisher:
     ...
 ```
 
-The wildcard bind makes the publisher auto-resolve a routable advertised address (the pod or machine IP). Leaving the worker on its loopback default and publishing it over LAN discovery emits a `LoopbackAdvertisementWarning`, since off-host subscribers cannot reach it.
+The wildcard bind makes the publisher auto-resolve a routable advertised address (the pod or machine IP). Leaving the worker on its loopback default and publishing it over LAN discovery emits a `LoopbackAdvertisementWarning`, since off-host subscribers cannot reach it. An IPv6 `advertise_host` is advertised and discovered as `[host]:port`; a link-local one (`fe80::/10`) is not discovered, see `LinkLocalAdvertisementWarning`.
 
 ### Custom workers
 
