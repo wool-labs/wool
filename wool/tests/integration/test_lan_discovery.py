@@ -205,3 +205,74 @@ class TestLanDiscoveryRoundTrip:
         assert event.metadata.identity == worker.identity
         expected_port = int(address.split(":")[1])
         assert event.metadata.address == f"127.0.0.1:{expected_port}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("namespace_a", "namespace_b"),
+        [
+            (f"ns-alpha-{uuid.uuid4().hex}", f"ns-beta-{uuid.uuid4().hex}"),
+            (None, None),
+        ],
+        ids=["distinct-namespaces", "namespaces-omitted"],
+    )
+    async def test_subscriber_should_skip_foreign_namespace_workers(
+        self, metadata, namespace_a, namespace_b
+    ):
+        """Test a worker reaches only subscribers on its own namespace.
+
+        Given:
+            Two LanDiscovery instances constructed separately, either
+            with distinct namespaces or both without a namespace, each
+            with a subscriber being iterated
+        When:
+            A worker is published through the first instance's publisher
+        Then:
+            It should be delivered to the first instance's subscriber
+            and not to the second's, while a worker published through
+            the second instance's publisher still reaches the second's.
+        """
+        # Arrange
+        discovery_a = LanDiscovery(namespace_a)
+        discovery_b = LanDiscovery(namespace_b)
+        publisher = discovery_a.publisher
+
+        async def first_event(subscriber):
+            async for event in subscriber:
+                return event
+
+        def collect(subscriber):
+            task = asyncio.create_task(
+                asyncio.wait_for(first_event(subscriber), timeout=2.0)
+            )
+            tasks.append(task)
+            return task
+
+        tasks = []
+
+        # Act & assert
+        try:
+            async with publisher:
+                foreign = collect(discovery_b.subscriber)
+                own = collect(discovery_a.subscriber)
+                await asyncio.sleep(0.1)
+
+                await publisher.publish("worker-added", metadata)
+                own_event = await own
+                assert own_event.metadata.uid == metadata.uid
+                with pytest.raises(asyncio.TimeoutError):
+                    await foreign
+
+            async with discovery_b.publisher as foreign_publisher:
+                control = collect(discovery_b.subscriber)
+                await asyncio.sleep(0.1)
+
+                await foreign_publisher.publish("worker-added", metadata)
+                control_event = await control
+                assert control_event.metadata.uid == metadata.uid
+        finally:
+            for task in tasks:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    pass
