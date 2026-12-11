@@ -30,6 +30,11 @@ from wool.utilities.afilter import afilter
 _TEST_NAMESPACE = f"test-{uuid.uuid4().hex}"
 _TEST_SERVICE_TYPE = f"_wool-{uuid.uuid4().hex[:6]}._tcp.local."
 
+_ipv4 = st.ip_addresses(v=4)
+_link_local_ipv6 = st.ip_addresses(network="fe80::/10")
+_routable_ipv6 = st.ip_addresses(v=6).filter(lambda a: not a.is_link_local)
+_ports = st.integers(min_value=1, max_value=65535)
+
 
 @pytest.fixture
 def metadata():
@@ -243,18 +248,6 @@ def mock_route_probe(mocker: MockerFixture):
     probe = mocker.MagicMock()
     probe.getsockname.return_value = ("192.0.2.7", 0)
     return mocker.patch.object(socket, "socket", return_value=probe)
-
-
-_ipv4 = st.ip_addresses(v=4)
-
-
-_link_local_ipv6 = st.ip_addresses(network="fe80::/10")
-
-
-_routable_ipv6 = st.ip_addresses(v=6).filter(lambda a: not a.is_link_local)
-
-
-_ports = st.integers(min_value=1, max_value=65535)
 
 
 @st.composite
@@ -1702,7 +1695,7 @@ class TestLanDiscoveryPublisher:
     @pytest.mark.asyncio
     async def test_publish_should_surface_bracketed_ipv6_when_advertise_host_ipv6(
         self,
-        worker_factory,  # noqa: F811
+        worker_factory,
     ):
         """Test an IPv6 advertise_host reaches a subscriber dialable.
 
