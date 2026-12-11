@@ -10,6 +10,7 @@ from pytest_mock import MockerFixture
 
 import wool
 from wool.runtime.routine.task import Task
+from wool.runtime.routine.task import TaskException
 from wool.runtime.routine.task import WorkerProxyLike
 
 
@@ -92,9 +93,7 @@ def sample_task(
             "args": (),
             "kwargs": {},
             "proxy": mock_proxy,
-            "timeout": 0,
             "caller": None,
-            "exception": None,
             "tag": None,
         }
         defaults.update(overrides)
@@ -103,6 +102,13 @@ def sample_task(
         return task
 
     return _create_task
+
+
+@pytest.fixture
+def deprecated_task_exception() -> TaskException:
+    """Provides a TaskException, asserting its deprecation warning on creation."""
+    with pytest.warns(DeprecationWarning, match="TaskException"):
+        return TaskException(type="ValueError", traceback=[])
 
 
 # Picklable test functions for decorator tests
