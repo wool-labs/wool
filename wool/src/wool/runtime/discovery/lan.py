@@ -83,8 +83,8 @@ class LinkLocalAdvertisementWarning(WoolWarning):
     """Emitted when a LAN discovery record advertises only link-local IPv6.
 
     A link-local IPv6 address (``fe80::/10``) cannot be dialed without a
-    zone index selecting the interface it belongs to, and a DNS-SD
-    record carries none. A subscriber skips a record whose only
+    zone index selecting the interface it belongs to, and the
+    subscriber learns none from the record. A subscriber skips a record whose only
     addresses are link-local, so the worker it advertises is never
     discovered; a routable IPv4 or IPv6 address on the same record is
     used instead, without a warning. Have the worker advertise a
@@ -97,7 +97,9 @@ class LinkLocalAdvertisementWarning(WoolWarning):
     Escalating the category to an error, e.g., with
     ``warnings.simplefilter("error", LinkLocalAdvertisementWarning)``
     or a filter on `WoolWarning`, turns the skip into a hard failure:
-    the subscription raises the warning, naming the record. Match the
+    the subscription raises the warning, naming the record. The raised
+    warning is a `Warning`, not a `~wool.WoolError`, so an
+    ``except wool.WoolError`` clause does not catch it. Match the
     filter on the category rather than the message: the issued text is
     the fixed one above, not the record-specific text the subscription
     raises. Subscribers sharing a namespace share one subscription, so
@@ -105,8 +107,8 @@ class LinkLocalAdvertisementWarning(WoolWarning):
     trigger it. A `WorkerPool` discovering workers through it stops
     tracking membership: workers it already admitted stay
     dispatchable, and the warning is raised in place of
-    `~wool.NoWorkersAvailable` or a quorum timeout, or from leaving the pool,
-    once that membership no longer serves.
+    `~wool.NoWorkersAvailable` or a quorum timeout, or from leaving
+    the pool, once that membership no longer serves.
 
     The warning is issued by the subscriber's listener, attributed to
     this module rather than to the consuming code, so install the
