@@ -1443,25 +1443,34 @@ class TestLanDiscoveryPublisher:
             assert publisher.services == {}
             mock_zeroconf.async_register_service.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("advertise_host", "bind_address"),
+        [(None, "[fd00::1]:50051"), ("fd00::1", "0.0.0.0:50051")],
+        ids=["bind-host", "advertise-host"],
+    )
     @pytest.mark.asyncio
     async def test_publish_worker_added_with_bracketed_ipv6_bind_host(
-        self, worker_factory
+        self, worker_factory, advertise_host, bind_address
     ):
-        """Test an IPv6-bound worker is discoverable by a subscriber.
+        """Test an IPv6-advertised worker is discoverable by a subscriber.
 
         Given:
-            A Publisher and Subscriber on the same host and a worker
-            bound to a bracketed non-wildcard IPv6 literal
+            A Publisher and Subscriber on the same host, and a worker
+            whose advertised host is the routable IPv6 literal
+            ``fd00::1``, either as its bracketed bind host or through
+            an advertise_host over an IPv4 wildcard bind
         When:
             The worker is published and the subscriber is iterated
         Then:
-            It should yield a worker-added event carrying the worker's
-            bracketed IPv6 address.
+            It should yield a worker-added event whose address is the
+            IPv6 host bracketed with the worker's port.
         """
         # Arrange
-        publisher = LanDiscovery.Publisher(_TEST_SERVICE_TYPE)
+        publisher = LanDiscovery.Publisher(
+            _TEST_SERVICE_TYPE, advertise_host=advertise_host
+        )
         subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        worker = worker_factory("[fd00::1]:50051")
+        worker = worker_factory(bind_address)
 
         events = []
         worker_discovered = asyncio.Event()
@@ -1492,7 +1501,7 @@ class TestLanDiscoveryPublisher:
 
         # Assert
         assert events[0].type == "worker-added"
-        assert events[0].metadata.address == worker.address
+        assert events[0].metadata.address == "[fd00::1]:50051"
 
     @pytest.mark.asyncio
     async def test_publish_worker_added_with_hostname_advertise_host(
@@ -1686,59 +1695,6 @@ class TestLanDiscoveryPublisher:
             # Assert
             service_info = publisher.services[str(worker.uid)]
             assert service_info.decoded_properties["identity"] is None
-
-    @pytest.mark.asyncio
-    async def test_publish_should_surface_bracketed_ipv6_when_advertise_host_ipv6(
-        self,
-        worker_factory,
-    ):
-        """Test an IPv6 advertise_host reaches a subscriber dialable.
-
-        Given:
-            A Publisher whose advertise_host is a routable IPv6
-            literal, a Subscriber on the same host, and a worker bound
-            to the IPv4 wildcard.
-        When:
-            The worker is published and the subscriber is iterated.
-        Then:
-            It should yield a worker-added event whose address is the
-            advertise_host bracketed with the worker's port.
-        """
-        # Arrange
-        publisher = LanDiscovery.Publisher(_TEST_SERVICE_TYPE, advertise_host="fd00::1")
-        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        worker = worker_factory("0.0.0.0:50051")
-
-        events = []
-        worker_discovered = asyncio.Event()
-
-        async def collect():
-            async for event in subscriber:
-                if event.metadata.uid == worker.uid:
-                    events.append(event)
-                    worker_discovered.set()
-                    break
-
-        # Act
-        async with publisher:
-            task = asyncio.create_task(collect())
-            await asyncio.sleep(0.1)
-            await publisher.publish("worker-added", worker)
-
-            try:
-                await asyncio.wait_for(worker_discovered.wait(), timeout=2.0)
-            except asyncio.TimeoutError:
-                pytest.fail("IPv6-advertised worker not discovered within timeout")
-            finally:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-
-        # Assert
-        assert events[0].type == "worker-added"
-        assert events[0].metadata.address == "[fd00::1]:50051"
 
 
 class TestLanDiscoverySubscriber:
