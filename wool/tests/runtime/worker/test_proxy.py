@@ -8,14 +8,18 @@ to avoid network overhead and ensure deterministic behavior.
 import asyncio
 import contextvars
 import copy
+import gc
 import inspect
 import logging
 import pickle
 import threading
 import uuid
 import warnings
+import weakref
+from collections.abc import Iterable
 from contextlib import AsyncExitStack
 from contextlib import contextmanager
+from contextlib import suppress
 from dataclasses import replace
 from types import MappingProxyType
 
@@ -37,6 +41,7 @@ from wool import protocol
 from wool.runtime.discovery.base import DiscoveryEvent
 from wool.runtime.discovery.exceptions import DiscoveryNamespaceNotFound
 from wool.runtime.discovery.local import LocalDiscovery
+from wool.runtime.discovery.pool import SubscriberMeta
 from wool.runtime.loadbalancer.base import LoadBalancerLike
 from wool.runtime.loadbalancer.base import NoWorkersAvailable
 from wool.runtime.routine.task import Task
@@ -825,24 +830,29 @@ def _failing_discovery(
     *,
     died: asyncio.Event | None = None,
     gate: asyncio.Event | None = None,
+    prime: Iterable[DiscoveryEvent] = (),
 ):
-    """Return a discovery subscriber whose stream raises straight away.
+    """Return a discovery subscriber whose stream raises `DiscoveryNamespaceNotFound`.
 
     Setting ``died`` lets a caller wait for the source to have failed
     without reaching into the proxy for the task carrying it. Passing
-    ``gate`` makes the stream suspend until it is set before raising.
+    ``gate`` makes the stream suspend until it is set before raising,
+    and ``prime`` yields its events before either.
     """
+    prime = list(prime)
 
     class _FailingDiscovery:
         def __aiter__(self):
             return self._gen()
 
         async def _gen(self):
+            for event in prime:
+                yield event
             try:
-                raise DiscoveryNamespaceNotFound(namespace)
-            finally:
                 if gate is not None:
                     await gate.wait()
+                raise DiscoveryNamespaceNotFound(namespace)
+            finally:
                 if died is not None:
                     died.set()
             yield  # pragma: no cover — makes this an async generator
@@ -850,11 +860,59 @@ def _failing_discovery(
     return _FailingDiscovery()
 
 
-async def _reported_failure(proxy, task) -> DiscoveryNamespaceNotFound:
-    """Dispatch once and return the subscription failure it reports."""
-    with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
-        await proxy.dispatch(task)
-    return excinfo.value
+def _decline(task):
+    """Decline a dispatch, as a legacy balancer does out of the proxy's sight."""
+    raise NoWorkersAvailable()
+
+
+@contextmanager
+def _loop_errors():
+    """Collect what the running loop reports to its exception handler.
+
+    Catches "Task was destroyed but it is pending" and unretrieved task
+    exceptions, which a pending task garbage-collected inside the block
+    reports there rather than raising.
+    """
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    reported: list[dict] = []
+    loop.set_exception_handler(lambda _, context: reported.append(context))
+    try:
+        yield reported
+        gc.collect()
+    finally:
+        loop.set_exception_handler(previous)
+
+
+class _Wrapping:
+    """Re-yield a `LocalDiscovery.Subscriber`, optionally after suspending.
+
+    Sets ``died``, when given, once the wrapped stream has ended.
+    """
+
+    def __init__(
+        self,
+        namespace: str,
+        *,
+        suspend_first: bool,
+        died: asyncio.Event | None = None,
+    ):
+        self._namespace = namespace
+        self._suspend_first = suspend_first
+        self._died = died
+
+    def __aiter__(self):
+        return self._gen()
+
+    async def _gen(self):
+        try:
+            if self._suspend_first:
+                await asyncio.sleep(0)
+            async for event in LocalDiscovery.Subscriber(self._namespace):
+                yield event
+        finally:
+            if self._died is not None:
+                self._died.set()
 
 
 def _traceback_depth(error: BaseException) -> int:
@@ -7158,24 +7216,18 @@ class TestWorkerProxy:
             version=protocol.__version__,
         )
 
-        class _DyingDiscovery:
-            def __aiter__(self):
-                return self._gen()
-
-            async def _gen(self):
-                yield DiscoveryEvent("worker-added", metadata=metadata)
-                await release.wait()
-                try:
-                    raise DiscoveryNamespaceNotFound("dying-namespace")
-                finally:
-                    died.set()
-
+        discovery = _failing_discovery(
+            "dying-namespace",
+            prime=[DiscoveryEvent("worker-added", metadata=metadata)],
+            gate=release,
+            died=died,
+        )
         streams: list = []
         proxy, _ = await _make_proxy_with_workers(
             connections=[_make_success_connection(mocker, streams)],
             loadbalancer=make_delegating_balancer(),
             mocker=mocker,
-            discovery=_DyingDiscovery(),
+            discovery=discovery,
             metadata_list=[metadata],
         )
         release.set()
@@ -7214,7 +7266,9 @@ class TestWorkerProxy:
             discovery=_failing_discovery("reported-once"), lazy=False, quorum=0
         )
         await proxy.start()
-        await _reported_failure(proxy, mock_wool_task)
+        with pytest.raises(DiscoveryNamespaceNotFound):
+            async with asyncio.timeout(5):
+                await proxy.dispatch(mock_wool_task)
 
         # Act & assert — no exception
         await proxy.stop()
@@ -7269,12 +7323,18 @@ class TestWorkerProxy:
             discovery=_failing_discovery("bounded"), lazy=False, quorum=0
         )
         await proxy.start()
-        first = _traceback_depth(await _reported_failure(proxy, mock_wool_task))
+        with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
+            async with asyncio.timeout(5):
+                await proxy.dispatch(mock_wool_task)
+        first = _traceback_depth(excinfo.value)
 
         try:
             # Act
             for _ in range(20):
-                last = _traceback_depth(await _reported_failure(proxy, mock_wool_task))
+                with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
+                    async with asyncio.timeout(5):
+                        await proxy.dispatch(mock_wool_task)
+                last = _traceback_depth(excinfo.value)
 
             # Assert
             assert last == first
@@ -7308,7 +7368,10 @@ class TestWorkerProxy:
 
         try:
             # Act
-            reported = await _reported_failure(proxy, mock_wool_task)
+            with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
+            reported = excinfo.value
 
             # Assert
             assert not isinstance(reported.__context__, NoWorkersAvailable)
@@ -7344,7 +7407,8 @@ class TestWorkerProxy:
         try:
             # Act & assert
             with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
-                await proxy.dispatch(mock_wool_task)
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
             assert excinfo.value.namespace == namespace
         finally:
             await proxy.stop()
@@ -7371,76 +7435,44 @@ class TestWorkerProxy:
         try:
             # Act & assert
             with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
-                await proxy.dispatch(mock_wool_task)
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
             assert excinfo.value.namespace == namespace
         finally:
             await proxy.stop()
 
     @pytest.mark.asyncio
-    @pytest.mark.skipif(
-        not hasattr(asyncio, "eager_task_factory"),
-        reason="eager task factories need Python 3.12",
-    )
-    async def test_dispatch_should_raise_the_bind_failure_under_eager_tasks(
-        self, mock_proxy_session, mock_wool_task
-    ):
-        """Test the first-dispatch report holds when tasks start eagerly.
-
-        Given:
-            A loop whose task factory runs each task's first step inside
-            create_task, and a lazy proxy with no quorum subscribed to a
-            namespace no owner holds
-        When:
-            The first task is dispatched
-        Then:
-            It should raise DiscoveryNamespaceNotFound rather than
-            NoWorkersAvailable.
-        """
-        # Arrange
-        loop = asyncio.get_running_loop()
-        previous = loop.get_task_factory()
-        loop.set_task_factory(asyncio.eager_task_factory)
-        namespace = f"first-dispatch-eager-{uuid.uuid4().hex[:12]}"
-        proxy = WorkerProxy(discovery=LocalDiscovery.Subscriber(namespace), quorum=None)
-
-        try:
-            # Act & assert
-            with pytest.raises(DiscoveryNamespaceNotFound):
-                await proxy.dispatch(mock_wool_task)
-        finally:
-            await proxy.stop()
-            loop.set_task_factory(previous)
-
-    @pytest.mark.asyncio
     async def test_dispatch_should_raise_no_workers_when_namespace_is_empty(
-        self, mock_proxy_session, mock_wool_task
+        self, mock_proxy_session, mock_wool_task, task_factory
     ):
-        """Test a healthy empty namespace is reported promptly as empty.
+        """Test a healthy empty namespace is reported as empty, not hung on.
 
         Given:
-            A lazy proxy with no quorum subscribed to a namespace an
-            owner holds with no workers registered
+            A loop running tasks with the default or the eager task
+            factory, and a lazy proxy with no quorum subscribed to a
+            namespace an owner holds with no workers registered
         When:
             The first task is dispatched
         Then:
-            It should raise NoWorkersAvailable without waiting, since a
+            It should raise NoWorkersAvailable rather than hang, since a
             bind that succeeded leaves nothing for the dispatch to wait
             for.
         """
         # Arrange
-        namespace = _unique("first-dispatch-empty")
+        with task_factory():
+            namespace = _unique("first-dispatch-empty")
 
-        with LocalDiscovery(namespace):
-            proxy = WorkerProxy(
-                discovery=LocalDiscovery.Subscriber(namespace), quorum=None
-            )
-            try:
-                # Act & assert
-                with pytest.raises(NoWorkersAvailable):
-                    async with asyncio.timeout(5):
-                        await proxy.dispatch(mock_wool_task)
-            finally:
-                await proxy.stop()
+            with LocalDiscovery(namespace):
+                proxy = WorkerProxy(
+                    discovery=LocalDiscovery.Subscriber(namespace), quorum=None
+                )
+                try:
+                    # Act & assert
+                    with pytest.raises(NoWorkersAvailable):
+                        async with asyncio.timeout(5):
+                            await proxy.dispatch(mock_wool_task)
+                finally:
+                    await proxy.stop()
 
     @pytest.mark.asyncio
     async def test_dispatch_should_raise_no_workers_when_joining_a_parked_subscription(
@@ -7455,11 +7487,12 @@ class TestWorkerProxy:
         When:
             The second proxy dispatches its first task
         Then:
-            It should raise NoWorkersAvailable without waiting, the
+            It should raise NoWorkersAvailable rather than hang, the
             shared subscription having bound before it joined.
         """
         # Arrange
         namespace = _unique("first-dispatch-shared")
+
         with LocalDiscovery(namespace):
             first = WorkerProxy(
                 discovery=LocalDiscovery.Subscriber(namespace), quorum=None
@@ -7469,7 +7502,8 @@ class TestWorkerProxy:
             )
             try:
                 with pytest.raises(NoWorkersAvailable):
-                    await first.dispatch(mock_wool_task)
+                    async with asyncio.timeout(5):
+                        await first.dispatch(mock_wool_task)
 
                 # Act & assert
                 with pytest.raises(NoWorkersAvailable):
@@ -7493,50 +7527,15 @@ class TestWorkerProxy:
         Then:
             It should raise that failure rather than NoWorkersAvailable.
         """
-
         # Arrange
         proxy = WorkerProxy(discovery=_failing_discovery("immediate"), quorum=None)
 
         try:
             # Act & assert
             with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
-                await proxy.dispatch(mock_wool_task)
-            assert excinfo.value.namespace == "immediate"
-        finally:
-            await proxy.stop()
-
-    @pytest.mark.asyncio
-    async def test_dispatch_should_raise_no_workers_when_a_subscriber_parks(
-        self, mock_proxy_session, mock_wool_task
-    ):
-        """Test a third-party subscriber that never reports does not hang dispatch.
-
-        Given:
-            A lazy proxy with no quorum over a discovery subscriber of
-            its own that parks without yielding or failing
-        When:
-            The first task is dispatched
-        Then:
-            It should raise NoWorkersAvailable without waiting on the
-            subscriber, which has nothing further to say.
-        """
-
-        # Arrange
-        class _ParkedDiscovery:
-            def __aiter__(self):
-                return self._gen()
-
-            async def _gen(self):
-                await asyncio.Event().wait()
-                yield  # pragma: no cover — makes this an async generator
-
-        proxy = WorkerProxy(discovery=_ParkedDiscovery(), quorum=None)
-
-        try:
-            # Act & assert
-            with pytest.raises(NoWorkersAvailable):
                 async with asyncio.timeout(5):
                     await proxy.dispatch(mock_wool_task)
+            assert excinfo.value.namespace == "immediate"
         finally:
             await proxy.stop()
 
@@ -7551,60 +7550,983 @@ class TestWorkerProxy:
             its own that suspends until released before its stream
             raises
         When:
-            The first task is dispatched, and another is dispatched
-            once the subscriber is released and its stream has raised
+            The first task is dispatched
         Then:
-            It should raise NoWorkersAvailable from the first, the
-            failure not yet having happened when it was decided, and
-            the failure from the second.
+            It should raise NoWorkersAvailable, the failure not yet
+            having happened when the dispatch was decided.
         """
         # Arrange
         release = asyncio.Event()
         proxy = WorkerProxy(
-            discovery=_failing_discovery("deferred", gate=release), quorum=None
+            discovery=_failing_discovery("deferred", gate=release),
+            quorum=None,
         )
 
         try:
             # Act & assert
             with pytest.raises(NoWorkersAvailable):
-                await proxy.dispatch(mock_wool_task)
-            release.set()
-            sentinel = proxy._sentinel_task
-            assert sentinel is not None
-            await asyncio.wait({sentinel}, timeout=5)
-            with pytest.raises(DiscoveryNamespaceNotFound):
-                await proxy.dispatch(mock_wool_task)
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
         finally:
             await proxy.stop()
 
     @pytest.mark.asyncio
-    async def test_dispatch_should_return_when_the_proxy_stops_during_the_first_dispatch(
+    async def test_dispatch_should_raise_the_bind_failure_when_a_deferred_failure_lands(
         self, mock_proxy_session, mock_wool_task
     ):
-        """Test a first dispatch concurrent with stop does not hang.
+        """Test a failure after the first dispatch reaches the next one.
 
         Given:
-            A started proxy with no quorum subscribed to an owned,
-            empty namespace, whose first dispatch is in flight
+            A lazy proxy with no quorum over a discovery subscriber that
+            suspended before failing, whose first dispatch raised
+            NoWorkersAvailable, and whose stream has since raised
         When:
-            The proxy is stopped before that dispatch has returned
+            Another task is dispatched
         Then:
-            It should end the dispatch with NoWorkersAvailable and stop
-            cleanly, rather than leaving the dispatch waiting on a
-            subscription that teardown cancelled.
+            It should raise DiscoveryNamespaceNotFound.
         """
         # Arrange
-        namespace = f"first-dispatch-stop-{uuid.uuid4().hex[:12]}"
+        release, died = asyncio.Event(), asyncio.Event()
+        proxy = WorkerProxy(
+            discovery=_failing_discovery("deferred", gate=release, died=died),
+            quorum=None,
+        )
 
-        with LocalDiscovery(namespace):
+        try:
+            with pytest.raises(NoWorkersAvailable):
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
+            release.set()
+            await asyncio.wait_for(died.wait(), timeout=5)
+
+            # Act & assert
+            with pytest.raises(DiscoveryNamespaceNotFound):
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
+        finally:
+            await proxy.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lazy", [True, False])
+    async def test_dispatch_should_raise_the_bind_failure_when_subscriber_is_filtered(
+        self, mock_proxy_session, mock_wool_task, lazy
+    ):
+        """Test a filtered subscriber's failed bind is reported first.
+
+        Given:
+            A proxy with no quorum over a subscriber from
+            LocalDiscovery.subscribe with a filter, to a namespace no
+            owner holds
+        When:
+            The first task is dispatched
+        Then:
+            It should raise DiscoveryNamespaceNotFound naming the
+            namespace rather than NoWorkersAvailable.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-filter")
+        subscriber = LocalDiscovery(namespace).subscribe(filter=lambda _: True)
+        proxy = WorkerProxy(discovery=subscriber, lazy=lazy, quorum=None)
+        if not lazy:
+            await proxy.start()
+
+        try:
+            # Act & assert
+            with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
+            assert excinfo.value.namespace == namespace
+        finally:
+            await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_raise_no_workers_when_filter_excludes_every_worker(
+        self, mock_proxy_session, mock_wool_task
+    ):
+        """Test a healthy filtered subscription that admits nobody is not hung.
+
+        Given:
+            A lazy proxy with no quorum over a filtered LocalDiscovery
+            subscriber whose filter rejects the one worker published to
+            an owned namespace
+        When:
+            The first task is dispatched
+        Then:
+            It should raise NoWorkersAvailable within the bound, the bind
+            having succeeded with nothing passing the filter.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-filtered-out")
+        metadata = WorkerMetadata(
+            uid=uuid.uuid4(),
+            address="127.0.0.1:50300",
+            pid=9300,
+            version=protocol.__version__,
+        )
+
+        with LocalDiscovery(namespace) as discovery:
+            async with discovery.publisher as publisher:
+                await publisher.publish("worker-added", metadata)
+                proxy = WorkerProxy(
+                    discovery=discovery.subscribe(filter=lambda _: False),
+                    quorum=None,
+                )
+                try:
+                    # Act & assert
+                    with pytest.raises(NoWorkersAvailable):
+                        async with asyncio.timeout(5):
+                            await proxy.dispatch(mock_wool_task)
+                finally:
+                    await proxy.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lazy", [True, False])
+    async def test_dispatch_should_raise_the_bind_failure_when_balancer_is_dispatching(
+        self, mock_proxy_session, mock_wool_task, lazy
+    ):
+        """Test the legacy balancer path reports a failed bind first.
+
+        Given:
+            A proxy with no quorum and a legacy dispatching balancer
+            that declines an empty pool, subscribed through
+            LocalDiscovery to a namespace no owner holds
+        When:
+            The first task is dispatched
+        Then:
+            It should raise DiscoveryNamespaceNotFound naming the
+            namespace rather than the balancer's NoWorkersAvailable.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-legacy")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
             proxy = WorkerProxy(
                 discovery=LocalDiscovery.Subscriber(namespace),
-                lazy=False,
+                loadbalancer=make_dispatching_balancer(on_dispatch=_decline),
+                lazy=lazy,
                 quorum=None,
+            )
+            if not lazy:
+                await proxy.start()
+
+        try:
+            # Act & assert
+            with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
+            assert excinfo.value.namespace == namespace
+        finally:
+            await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_raise_no_workers_when_dispatching_balancer_binds(
+        self, mock_proxy_session, mock_wool_task
+    ):
+        """Test the legacy balancer path still declines a healthy empty pool.
+
+        Given:
+            A lazy proxy with no quorum and a legacy dispatching balancer
+            that declines an empty pool, subscribed to an owned namespace
+            with no workers registered
+        When:
+            The first task is dispatched
+        Then:
+            It should raise NoWorkersAvailable within the bound, the bind
+            having succeeded.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-legacy-empty")
+
+        with LocalDiscovery(namespace):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                proxy = WorkerProxy(
+                    discovery=LocalDiscovery.Subscriber(namespace),
+                    loadbalancer=make_dispatching_balancer(on_dispatch=_decline),
+                    quorum=None,
+                )
+            try:
+                # Act & assert
+                with pytest.raises(NoWorkersAvailable):
+                    async with asyncio.timeout(5):
+                        await proxy.dispatch(mock_wool_task)
+            finally:
+                await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_raise_the_bind_failure_when_a_failed_run_preceded(
+        self, mock_proxy_session, mock_wool_task
+    ):
+        """Test a new run over a still-unowned namespace reports afresh.
+
+        Given:
+            A proxy whose first dispatch reported a failed bind to a
+            namespace no owner holds, and which has since stopped
+        When:
+            A new lazy proxy with no quorum over the same namespace
+            dispatches its first task
+        Then:
+            It should raise DiscoveryNamespaceNotFound again rather than
+            NoWorkersAvailable, the new run's readiness being its own.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-rerun")
+        first = WorkerProxy(discovery=LocalDiscovery.Subscriber(namespace), quorum=None)
+        try:
+            with pytest.raises(DiscoveryNamespaceNotFound):
+                async with asyncio.timeout(5):
+                    await first.dispatch(mock_wool_task)
+        finally:
+            await first.stop()
+        second = WorkerProxy(discovery=LocalDiscovery.Subscriber(namespace), quorum=None)
+
+        try:
+            # Act & assert
+            with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
+                async with asyncio.timeout(5):
+                    await second.dispatch(mock_wool_task)
+            assert excinfo.value.namespace == namespace
+        finally:
+            await second.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_raise_no_workers_when_namespace_owned_after_failure(
+        self, mock_proxy_session, mock_wool_task
+    ):
+        """Test a run after a failed one binds once the namespace is owned.
+
+        Given:
+            A proxy whose first dispatch reported a failed bind to a
+            namespace no owner held, and which has since stopped, after
+            which an owner takes the namespace with no workers
+        When:
+            A new lazy proxy with no quorum over that namespace
+            dispatches its first task
+        Then:
+            It should raise NoWorkersAvailable within the bound, rather
+            than the earlier run's bind failure.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-recover")
+        first = WorkerProxy(discovery=LocalDiscovery.Subscriber(namespace), quorum=None)
+        try:
+            with pytest.raises(DiscoveryNamespaceNotFound):
+                async with asyncio.timeout(5):
+                    await first.dispatch(mock_wool_task)
+        finally:
+            await first.stop()
+
+        with LocalDiscovery(namespace):
+            second = WorkerProxy(
+                discovery=LocalDiscovery.Subscriber(namespace), quorum=None
+            )
+            try:
+                # Act & assert
+                with pytest.raises(NoWorkersAvailable):
+                    async with asyncio.timeout(5):
+                        await second.dispatch(mock_wool_task)
+            finally:
+                await second.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_raise_the_same_failure_when_dispatched_again(
+        self, mock_proxy_session, mock_wool_task
+    ):
+        """Test later dispatches repeat the failure the first one reported.
+
+        Given:
+            A lazy proxy with no quorum over a namespace no owner holds,
+            whose first dispatch has reported the failed bind
+        When:
+            Further tasks are dispatched
+        Then:
+            It should raise the very same DiscoveryNamespaceNotFound
+            instance from each of them.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-repeat")
+        proxy = WorkerProxy(discovery=LocalDiscovery.Subscriber(namespace), quorum=None)
+
+        try:
+            with pytest.raises(DiscoveryNamespaceNotFound) as first:
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
+
+            # Act
+            repeated = []
+            for _ in range(3):
+                with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
+                    async with asyncio.timeout(5):
+                        await proxy.dispatch(mock_wool_task)
+                repeated.append(excinfo.value)
+
+            # Assert
+            assert all(error is first.value for error in repeated)
+        finally:
+            await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_stop_should_return_cleanly_when_first_dispatch_reported_failure(
+        self, mock_proxy_session, mock_wool_task
+    ):
+        """Test teardown does not report again what the first dispatch did.
+
+        Given:
+            A lazy proxy with no quorum over a namespace no owner holds,
+            whose first dispatch, which also started it, has reported
+            the failed bind
+        When:
+            The proxy is stopped
+        Then:
+            It should return cleanly rather than raise the failure a
+            second time.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-stop-clean")
+        proxy = WorkerProxy(discovery=LocalDiscovery.Subscriber(namespace), quorum=None)
+        with pytest.raises(DiscoveryNamespaceNotFound):
+            async with asyncio.timeout(5):
+                await proxy.dispatch(mock_wool_task)
+
+        # Act & assert — no exception
+        async with asyncio.timeout(5):
+            await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_serve_a_published_worker_when_quorum_awaits_it(
+        self, mock_proxy_session, mock_wool_task, mocker: MockerFixture
+    ):
+        """Test a healthy bind with a registered worker serves the first dispatch.
+
+        Given:
+            A lazy proxy with a quorum of one over an owned
+            LocalDiscovery namespace with one compatible worker
+            published, its connection stubbed to succeed
+        When:
+            The first task is dispatched
+        Then:
+            It should return that worker's result stream.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-served")
+        metadata = WorkerMetadata(
+            uid=uuid.uuid4(),
+            address="127.0.0.1:50301",
+            pid=9301,
+            version=protocol.__version__,
+        )
+        streams: list = []
+        mocker.patch.object(
+            wp,
+            "WorkerConnection",
+            return_value=_make_success_connection(mocker, streams),
+        )
+
+        with LocalDiscovery(namespace) as discovery:
+            async with discovery.publisher as publisher:
+                await publisher.publish("worker-added", metadata)
+                proxy = WorkerProxy(
+                    discovery=LocalDiscovery.Subscriber(namespace),
+                    quorum=1,
+                    quorum_timeout=5,
+                )
+                try:
+                    # Act
+                    async with asyncio.timeout(5):
+                        stream = await proxy.dispatch(mock_wool_task)
+                        results = [item async for item in stream]
+
+                    # Assert
+                    assert results == ["ok"]
+                finally:
+                    await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_raise_no_workers_when_held_workers_fail_after_death(
+        self, mock_proxy_session, mock_wool_task, mocker: MockerFixture
+    ):
+        """Test exhausted held workers are reported over a dead subscription.
+
+        Given:
+            A started proxy holding one admitted worker whose connection
+            fails every dispatch transiently, so the worker stays held,
+            after which its discovery subscription raises
+            DiscoveryNamespaceNotFound
+        When:
+            A task is dispatched
+        Then:
+            It should raise NoWorkersAvailable within the bound, the held
+            worker having been exhausted in the data plane, rather than
+            the subscription's failure.
+        """
+        # Arrange
+        release, died = asyncio.Event(), asyncio.Event()
+        metadata = WorkerMetadata(
+            uid=uuid.uuid4(),
+            address="127.0.0.1:50302",
+            pid=9302,
+            version=protocol.__version__,
+        )
+        connection = mocker.MagicMock(spec=WorkerConnection)
+        connection.dispatch = mocker.AsyncMock(side_effect=TransientRpcError())
+        mocker.patch.object(wp, "WorkerConnection", return_value=connection)
+
+        discovery = _failing_discovery(
+            "dying-namespace",
+            prime=[DiscoveryEvent("worker-added", metadata=metadata)],
+            gate=release,
+            died=died,
+        )
+        proxy = WorkerProxy(discovery=discovery, lazy=False, quorum=1)
+        await proxy.start()
+        release.set()
+        await asyncio.wait_for(died.wait(), timeout=5)
+
+        try:
+            # Act & assert
+            with pytest.raises(NoWorkersAvailable):
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
+        finally:
+            # The subscription's failure is reported here, not under test.
+            with suppress(DiscoveryNamespaceNotFound):
+                await proxy.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lazy", [True, False])
+    @pytest.mark.parametrize("yields", range(21))
+    async def test_dispatch_should_raise_the_bind_failure_when_dispatched_after_yields(
+        self, mock_proxy_session, mock_wool_task, yields, lazy, task_factory
+    ):
+        """Test the first dispatch reports a failed bind at any loop phase.
+
+        Given:
+            A loop running tasks with the default or the eager task
+            factory, a lazy or started proxy with no quorum subscribed
+            through LocalDiscovery to a namespace no owner holds, and
+            between 0 and 20 event-loop yields elapsed since the proxy
+            was built or started, which place a started proxy's bind at
+            each phase, while a lazy proxy starts its bind with the
+            dispatch
+        When:
+            The first task is dispatched
+        Then:
+            It should raise DiscoveryNamespaceNotFound, whichever phase
+            of the bind a started proxy's sentinel had reached.
+        """
+        # Arrange
+        with task_factory():
+            namespace = _unique("first-dispatch-yields")
+            proxy = WorkerProxy(
+                discovery=LocalDiscovery.Subscriber(namespace), lazy=lazy, quorum=None
+            )
+            if not lazy:
+                await proxy.start()
+            for _ in range(yields):
+                await asyncio.sleep(0)
+
+            try:
+                # Act & assert
+                with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
+                    async with asyncio.timeout(5):
+                        await proxy.dispatch(mock_wool_task)
+                assert excinfo.value.namespace == namespace
+            finally:
+                await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_not_retain_the_task_when_declined_for_membership(
+        self, mock_proxy_session
+    ):
+        """Test a dispatch declined for want of membership leaves its task free.
+
+        Given:
+            A lazy proxy with no quorum subscribed to an owned namespace
+            with no workers, a weakly referenceable task, and cyclic
+            garbage collection disabled
+        When:
+            The task is dispatched and the NoWorkersAvailable it raises
+            is dropped
+        Then:
+            It should leave the task unreachable by reference counting
+            alone, the decline holding no cycle through the dispatch
+            frame.
+        """
+
+        # Arrange
+        class _Task:
+            pass
+
+        namespace = _unique("first-dispatch-retention")
+        with LocalDiscovery(namespace):
+            proxy = WorkerProxy(
+                discovery=LocalDiscovery.Subscriber(namespace), quorum=None
+            )
+            task = _Task()
+            reference = weakref.ref(task)
+            gc.disable()
+            try:
+                # Act
+                with pytest.raises(NoWorkersAvailable):
+                    async with asyncio.timeout(5):
+                        await proxy.dispatch(task)  # type: ignore[arg-type]
+                del task
+
+                # Assert
+                assert reference() is None
+            finally:
+                gc.enable()
+                await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_raise_no_workers_when_another_teardown_holds_the_pool(
+        self, mock_proxy_session, mock_wool_task
+    ):
+        """Test a first dispatch does not wait on another subscription's teardown.
+
+        Given:
+            A proxy stopping over a pooled subscriber whose shutdown is
+            held open, and a second proxy with no quorum subscribed to an
+            owned namespace with no workers
+        When:
+            The second proxy's first task is dispatched while that
+            shutdown is still held
+        Then:
+            It should raise NoWorkersAvailable promptly rather than wait
+            for the unrelated teardown to finish.
+        """
+        # Arrange
+        shutting_down, release = asyncio.Event(), asyncio.Event()
+
+        class _SlowShutdown(metaclass=SubscriberMeta, key=lambda cls, name: name):
+            def __init__(self, name):
+                self.name = name
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                await asyncio.Event().wait()
+                yield  # pragma: no cover — makes this an async generator
+
+            async def _shutdown(self):
+                shutting_down.set()
+                await release.wait()
+
+        retiring = WorkerProxy(
+            discovery=_SlowShutdown(_unique("retiring")), lazy=False, quorum=None
+        )
+        await retiring.start()
+        stopping = asyncio.create_task(retiring.stop())
+        namespace = _unique("first-dispatch-teardown")
+
+        try:
+            await asyncio.wait_for(shutting_down.wait(), timeout=5)
+            with LocalDiscovery(namespace):
+                proxy = WorkerProxy(
+                    discovery=LocalDiscovery.Subscriber(namespace), quorum=None
+                )
+                try:
+                    # Act & assert
+                    with pytest.raises(NoWorkersAvailable):
+                        async with asyncio.timeout(2):
+                            await proxy.dispatch(mock_wool_task)
+                finally:
+                    release.set()
+                    await proxy.stop()
+        finally:
+            release.set()
+            await stopping
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("yields", range(11))
+    async def test_dispatch_should_raise_the_bind_failure_when_trailing_a_lazy_start(
+        self, mock_proxy_session, mock_wool_task, yields
+    ):
+        """Test a dispatch issued while a lazy start's bind runs reports it.
+
+        Given:
+            A lazy proxy with no quorum subscribed to a namespace no
+            owner holds, whose first dispatch has started it and is in
+            flight
+        When:
+            A second dispatch is issued between 0 and 10 event-loop
+            yields later
+        Then:
+            It should raise DiscoveryNamespaceNotFound from both.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-trailing")
+        proxy = WorkerProxy(discovery=LocalDiscovery.Subscriber(namespace), quorum=None)
+        leading = asyncio.create_task(proxy.dispatch(mock_wool_task))
+        for _ in range(yields):
+            await asyncio.sleep(0)
+
+        try:
+            # Act
+            async with asyncio.timeout(5):
+                trailing = await asyncio.gather(
+                    proxy.dispatch(mock_wool_task), return_exceptions=True
+                )
+                done, _ = await asyncio.wait({leading})
+
+            # Assert
+            assert leading in done
+            assert isinstance(leading.exception(), DiscoveryNamespaceNotFound)
+            assert isinstance(trailing[0], DiscoveryNamespaceNotFound)
+        finally:
+            leading.cancel()
+            await asyncio.wait({leading})
+            await proxy.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lazy", [True, False])
+    async def test_dispatch_should_raise_the_bind_failure_to_every_concurrent_dispatch(
+        self, mock_proxy_session, mock_wool_task, lazy, task_factory
+    ):
+        """Test concurrent first dispatches each report a failed bind.
+
+        Given:
+            A loop running tasks with the default or the eager task
+            factory, and a lazy or started proxy with no quorum
+            subscribed to a namespace no owner holds
+        When:
+            Sixteen first dispatches are issued concurrently
+        Then:
+            It should raise DiscoveryNamespaceNotFound naming the
+            namespace from every one of them.
+        """
+        # Arrange
+        with task_factory():
+            namespace = _unique("first-dispatch-gather")
+            proxy = WorkerProxy(
+                discovery=LocalDiscovery.Subscriber(namespace), lazy=lazy, quorum=None
+            )
+            if not lazy:
+                await proxy.start()
+
+            try:
+                # Act
+                async with asyncio.timeout(5):
+                    outcomes = await asyncio.gather(
+                        *(proxy.dispatch(mock_wool_task) for _ in range(16)),
+                        return_exceptions=True,
+                    )
+
+                # Assert
+                assert all(
+                    isinstance(outcome, DiscoveryNamespaceNotFound)
+                    and outcome.namespace == namespace
+                    for outcome in outcomes
+                ), outcomes
+            finally:
+                await proxy.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lazy", [True, False])
+    async def test_dispatch_should_raise_no_workers_to_every_concurrent_dispatch(
+        self, mock_proxy_session, mock_wool_task, lazy, task_factory
+    ):
+        """Test concurrent first dispatches to an empty namespace are all refused.
+
+        Given:
+            A loop running tasks with the default or the eager task
+            factory, and a lazy or started proxy with no quorum
+            subscribed to an owned namespace with no workers registered
+        When:
+            Sixteen first dispatches are issued concurrently
+        Then:
+            It should raise NoWorkersAvailable from every one of them
+            within the bound.
+        """
+        # Arrange
+        with task_factory():
+            namespace = _unique("first-dispatch-gather-empty")
+
+            with LocalDiscovery(namespace):
+                proxy = WorkerProxy(
+                    discovery=LocalDiscovery.Subscriber(namespace),
+                    lazy=lazy,
+                    quorum=None,
+                )
+                if not lazy:
+                    await proxy.start()
+
+                try:
+                    # Act
+                    async with asyncio.timeout(5):
+                        outcomes = await asyncio.gather(
+                            *(proxy.dispatch(mock_wool_task) for _ in range(16)),
+                            return_exceptions=True,
+                        )
+
+                    # Assert
+                    assert all(
+                        isinstance(outcome, NoWorkersAvailable) for outcome in outcomes
+                    ), outcomes
+                finally:
+                    await proxy.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("yields", range(8))
+    async def test_dispatch_should_leave_the_proxy_usable_when_cancelled_mid_bind(
+        self, mock_proxy_session, mock_wool_task, yields
+    ):
+        """Test cancelling a first dispatch around the bind wait is harmless.
+
+        Given:
+            A started proxy with no quorum subscribed to a namespace no
+            owner holds, and a first dispatch in flight for between 0
+            and 7 event-loop yields
+        When:
+            That dispatch is cancelled, and another is then dispatched
+        Then:
+            It should end the first with CancelledError unless it had
+            already reported the failure, raise DiscoveryNamespaceNotFound
+            from the second, and stop without raising.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-cancel")
+        proxy = WorkerProxy(
+            discovery=LocalDiscovery.Subscriber(namespace), lazy=False, quorum=None
+        )
+        await proxy.start()
+        first = asyncio.create_task(proxy.dispatch(mock_wool_task))
+        for _ in range(yields):
+            await asyncio.sleep(0)
+
+        try:
+            # Act
+            first.cancel()
+            async with asyncio.timeout(5):
+                await asyncio.wait({first})
+                second = await asyncio.gather(
+                    proxy.dispatch(mock_wool_task), return_exceptions=True
+                )
+
+            # Assert
+            assert first.cancelled() or isinstance(
+                first.exception(), DiscoveryNamespaceNotFound
+            )
+            assert isinstance(second[0], DiscoveryNamespaceNotFound)
+        finally:
+            await proxy.stop()
+
+    @pytest.mark.asyncio
+    # Well inside the bind wait, so a turn more or less in the pipeline does
+    # not move a case out of it; the whole window, where either outcome is
+    # legitimate, is `..._leave_the_proxy_usable_when_cancelled_mid_bind`.
+    @pytest.mark.parametrize("yields", range(1, 4))
+    async def test_dispatch_should_raise_cancelled_error_when_cancelled_awaiting_bind(
+        self, mock_proxy_session, mock_wool_task, yields
+    ):
+        """Test a dispatch cancelled during the bind wait propagates the cancel.
+
+        Given:
+            A started proxy with no quorum subscribed to a namespace no
+            owner holds, and a first dispatch in flight for between 1
+            and 3 event-loop yields, i.e., past its first step and still
+            waiting on the bind
+        When:
+            That dispatch is cancelled
+        Then:
+            It should end the dispatch with CancelledError.
+        """
+        # Arrange
+        proxy = WorkerProxy(
+            discovery=LocalDiscovery.Subscriber(_unique("cancel-sweep")),
+            lazy=False,
+            quorum=None,
+        )
+        await proxy.start()
+        dispatch = asyncio.create_task(proxy.dispatch(mock_wool_task))
+        for _ in range(yields):
+            await asyncio.sleep(0)
+
+        try:
+            # Act
+            dispatch.cancel()
+            async with asyncio.timeout(5):
+                await asyncio.wait({dispatch})
+
+            # Assert
+            assert dispatch.cancelled()
+        finally:
+            with suppress(DiscoveryNamespaceNotFound):
+                await proxy.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("yields", range(8))
+    async def test_dispatch_should_raise_the_bind_failure_when_proxies_share_it(
+        self, mock_proxy_session, mock_wool_task, yields, task_factory
+    ):
+        """Test two proxies sharing one failing subscription both report it.
+
+        Given:
+            A loop running tasks with the default or the eager task
+            factory, and two lazy proxies with no quorum subscribed through
+            LocalDiscovery to one namespace no owner holds, in one
+            context so they share a subscription, the first with a
+            dispatch in flight
+        When:
+            The second dispatches between 0 and 7 event-loop yields
+            later
+        Then:
+            It should raise DiscoveryNamespaceNotFound from both.
+        """
+        # Arrange
+        with task_factory():
+            namespace = _unique("first-dispatch-shared-fail")
+            first = WorkerProxy(
+                discovery=LocalDiscovery.Subscriber(namespace), quorum=None
+            )
+            second = WorkerProxy(
+                discovery=LocalDiscovery.Subscriber(namespace), quorum=None
+            )
+            leading = asyncio.create_task(first.dispatch(mock_wool_task))
+            for _ in range(yields):
+                await asyncio.sleep(0)
+
+            try:
+                # Act
+                async with asyncio.timeout(5):
+                    trailing = await asyncio.gather(
+                        second.dispatch(mock_wool_task), return_exceptions=True
+                    )
+                    await asyncio.wait({leading})
+
+                # Assert
+                assert isinstance(leading.exception(), DiscoveryNamespaceNotFound)
+                assert isinstance(trailing[0], DiscoveryNamespaceNotFound)
+            finally:
+                leading.cancel()
+                await asyncio.wait({leading})
+                await second.stop()
+                await first.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("yields", range(8))
+    async def test_dispatch_should_raise_no_workers_when_proxies_share_a_bind(
+        self, mock_proxy_session, mock_wool_task, yields, task_factory
+    ):
+        """Test a proxy joining a healthy bind in flight does not hang.
+
+        Given:
+            A loop running tasks with the default or the eager task
+            factory, and two lazy proxies with no quorum subscribed through
+            LocalDiscovery to one owned, empty namespace, in one context
+            so they share a subscription, the first with a dispatch in
+            flight
+        When:
+            The second dispatches between 0 and 7 event-loop yields
+            later
+        Then:
+            It should raise NoWorkersAvailable from both within the
+            bound.
+        """
+        # Arrange
+        with task_factory():
+            namespace = _unique("first-dispatch-shared-empty")
+
+            with LocalDiscovery(namespace):
+                first = WorkerProxy(
+                    discovery=LocalDiscovery.Subscriber(namespace), quorum=None
+                )
+                second = WorkerProxy(
+                    discovery=LocalDiscovery.Subscriber(namespace), quorum=None
+                )
+                leading = asyncio.create_task(first.dispatch(mock_wool_task))
+                for _ in range(yields):
+                    await asyncio.sleep(0)
+
+                try:
+                    # Act
+                    async with asyncio.timeout(5):
+                        trailing = await asyncio.gather(
+                            second.dispatch(mock_wool_task), return_exceptions=True
+                        )
+                        await asyncio.wait({leading})
+
+                    # Assert
+                    assert isinstance(leading.exception(), NoWorkersAvailable)
+                    assert isinstance(trailing[0], NoWorkersAvailable)
+                finally:
+                    leading.cancel()
+                    await asyncio.wait({leading})
+                    await second.stop()
+                    await first.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("yields", range(1, 8))
+    async def test_dispatch_should_end_when_the_proxy_stops_during_a_failing_bind(
+        self, mock_proxy_session, mock_wool_task, yields
+    ):
+        """Test stop racing a first dispatch on a failing bind ends both.
+
+        Given:
+            A started proxy with no quorum subscribed to a namespace no
+            owner holds, whose first dispatch has been in flight for
+            between 1 and 7 event-loop yields
+        When:
+            The proxy is stopped
+        Then:
+            It should end the dispatch with NoWorkersAvailable or the
+            failure, stop without raising anything but the failure, and
+            leave no task the loop reports destroyed while pending.
+        """
+        # Arrange
+        with _loop_errors() as reported:
+            namespace = _unique("first-dispatch-stop-fail")
+            proxy = WorkerProxy(
+                discovery=LocalDiscovery.Subscriber(namespace), lazy=False, quorum=None
             )
             await proxy.start()
             dispatch = asyncio.create_task(proxy.dispatch(mock_wool_task))
-            await asyncio.sleep(0)
+            for _ in range(yields):
+                await asyncio.sleep(0)
+
+            # Act
+            stopped = await asyncio.gather(proxy.stop(), return_exceptions=True)
+            done, _ = await asyncio.wait({dispatch}, timeout=5)
+
+            # Assert
+            assert dispatch in done
+            outcome = dispatch.exception()
+            assert isinstance(outcome, (NoWorkersAvailable, DiscoveryNamespaceNotFound))
+            assert stopped[0] is None or isinstance(
+                stopped[0], DiscoveryNamespaceNotFound
+            )
+            del dispatch, done, outcome, stopped
+        assert reported == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("yields", range(1, 8))
+    async def test_dispatch_should_end_when_the_proxy_stops_during_a_healthy_bind(
+        self, mock_proxy_session, mock_wool_task, yields
+    ):
+        """Test stop racing a first dispatch on a healthy bind ends both.
+
+        Given:
+            A started proxy with no quorum subscribed to an owned, empty
+            namespace, whose first dispatch has been in flight for
+            between 1 and 7 event-loop yields
+        When:
+            The proxy is stopped
+        Then:
+            It should end the dispatch with NoWorkersAvailable, stop
+            without raising, and leave no task the loop reports
+            destroyed while pending.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-stop-empty")
+        with LocalDiscovery(namespace), _loop_errors() as reported:
+            proxy = WorkerProxy(
+                discovery=LocalDiscovery.Subscriber(namespace), lazy=False, quorum=None
+            )
+            await proxy.start()
+            dispatch = asyncio.create_task(proxy.dispatch(mock_wool_task))
+            for _ in range(yields):
+                await asyncio.sleep(0)
 
             # Act
             await proxy.stop()
@@ -7613,6 +8535,171 @@ class TestWorkerProxy:
             # Assert
             assert dispatch in done
             assert isinstance(dispatch.exception(), NoWorkersAvailable)
+            del dispatch, done
+        assert reported == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            "parked-generator",
+            "parked-iterator",
+            "sync-wrapper-empty",
+            "deferred-wrapper-empty",
+        ],
+    )
+    async def test_dispatch_should_raise_no_workers_when_subscriber_shape_binds_nothing(
+        self, mock_proxy_session, mock_wool_task, shape
+    ):
+        """Test subscriber shapes that report nothing never hang a dispatch.
+
+        Given:
+            A lazy proxy with no quorum over a subscriber that parks as
+            an async generator or a plain async iterator, or that wraps
+            a LocalDiscovery subscriber to an owned, empty namespace with
+            or without suspending first
+        When:
+            The first task is dispatched
+        Then:
+            It should raise NoWorkersAvailable within the bound.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-shape")
+        discovery = {
+            "parked-generator": lambda: _GatedDiscovery((), (), asyncio.Event()),
+            "parked-iterator": lambda: _SteppedDiscovery(),
+            "sync-wrapper-empty": lambda: _Wrapping(namespace, suspend_first=False),
+            "deferred-wrapper-empty": lambda: _Wrapping(namespace, suspend_first=True),
+        }[shape]()
+
+        with LocalDiscovery(namespace):
+            proxy = WorkerProxy(discovery=discovery, quorum=None)
+            try:
+                # Act & assert
+                with pytest.raises(NoWorkersAvailable):
+                    async with asyncio.timeout(5):
+                        await proxy.dispatch(mock_wool_task)
+            finally:
+                await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_raise_the_bind_failure_when_a_sync_wrapper_fails(
+        self, mock_proxy_session, mock_wool_task
+    ):
+        """Test a subscriber wrapping a failing bind synchronously reports it.
+
+        Given:
+            A lazy proxy with no quorum over a subscriber of its own that
+            iterates a LocalDiscovery subscriber to a namespace no owner
+            holds without suspending first
+        When:
+            The first task is dispatched
+        Then:
+            It should raise DiscoveryNamespaceNotFound naming the
+            namespace.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-sync-wrap")
+        proxy = WorkerProxy(
+            discovery=_Wrapping(namespace, suspend_first=False), quorum=None
+        )
+
+        try:
+            # Act & assert
+            with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
+            assert excinfo.value.namespace == namespace
+        finally:
+            await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_raise_the_failure_later_when_a_wrapper_defers_bind(
+        self, mock_proxy_session, mock_wool_task
+    ):
+        """Test a wrapper that suspends before a failing bind never hangs.
+
+        Given:
+            A lazy proxy with no quorum over a subscriber of its own that
+            suspends once and then iterates a LocalDiscovery subscriber
+            to a namespace no owner holds
+        When:
+            The first task is dispatched, and a second after the
+            subscription has failed
+        Then:
+            It should end the first within the bound with
+            NoWorkersAvailable or the failure, and raise
+            DiscoveryNamespaceNotFound from the second.
+        """
+        # Arrange
+        namespace = _unique("first-dispatch-deferred-wrap")
+        died = asyncio.Event()
+        proxy = WorkerProxy(
+            discovery=_Wrapping(namespace, suspend_first=True, died=died),
+            quorum=None,
+        )
+
+        try:
+            # Act
+            async with asyncio.timeout(5):
+                first = await asyncio.gather(
+                    proxy.dispatch(mock_wool_task), return_exceptions=True
+                )
+                await died.wait()
+                with pytest.raises(DiscoveryNamespaceNotFound) as excinfo:
+                    async with asyncio.timeout(5):
+                        await proxy.dispatch(mock_wool_task)
+                second = excinfo.value
+
+            # Assert
+            assert isinstance(first[0], (NoWorkersAvailable, DiscoveryNamespaceNotFound))
+            assert second.namespace == namespace
+        finally:
+            await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_raise_no_workers_when_a_subscriber_retries_its_bind(
+        self, mock_proxy_session, mock_wool_task
+    ):
+        """Test a subscriber that swallows and retries a failed bind does not hang.
+
+        Given:
+            A lazy proxy with no quorum over a subscriber of its own that
+            iterates a LocalDiscovery subscriber to a namespace no owner
+            holds, catching DiscoveryNamespaceNotFound and retrying
+        When:
+            The first task is dispatched
+        Then:
+            It should raise NoWorkersAvailable within the bound, the
+            subscription being alive and holding no workers.
+        """
+
+        # Arrange
+        class _SwallowingRetry:
+            def __init__(self, namespace: str):
+                self._namespace = namespace
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                while True:
+                    try:
+                        async for event in LocalDiscovery.Subscriber(self._namespace):
+                            yield event
+                    except DiscoveryNamespaceNotFound:
+                        await asyncio.sleep(0.01)
+
+        namespace = _unique("first-dispatch-retry")
+        proxy = WorkerProxy(discovery=_SwallowingRetry(namespace), quorum=None)
+
+        try:
+            # Act & assert
+            with pytest.raises(NoWorkersAvailable):
+                async with asyncio.timeout(5):
+                    await proxy.dispatch(mock_wool_task)
+        finally:
+            await proxy.stop()
 
     @pytest.mark.asyncio
     async def test_workers_property_returns_workers_list(
