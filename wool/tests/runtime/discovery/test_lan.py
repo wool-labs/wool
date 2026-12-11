@@ -153,10 +153,6 @@ class _SubscriberDriver:
         await self._announce("remove_service", info)
         self._records.pop(info.name, None)
 
-    async def unresolved(self, info: ServiceInfo) -> None:
-        """Announce ``info`` without answering its service-info lookup."""
-        await self._announce("add_service", info)
-
 
 @pytest.fixture
 def subscriber_driver_factory(mocker: MockerFixture):
@@ -2244,82 +2240,51 @@ class TestLanDiscoverySubscriber:
         assert events[0].metadata.tags == frozenset({"gpu"})
         assert _logged(caplog) == []
 
+    @pytest.mark.parametrize(
+        ("lookup", "level", "reason"),
+        [
+            (_unresolvable_lookup, logging.DEBUG, "unresolvable"),
+            (_failing_lookup, logging.ERROR, "error"),
+        ],
+        ids=["unresolvable", "error"],
+    )
     @pytest.mark.asyncio
-    async def test___aiter___should_log_at_debug_when_a_record_is_unresolvable(
-        self, subscriber_driver, caplog
+    async def test___aiter___should_log_and_skip_when_a_lookup_yields_no_worker(
+        self, subscriber_driver, caplog, mocker: MockerFixture, lookup, level, reason
     ):
-        """Test an unresolvable announcement is reported as routine churn.
+        """Test a lookup that yields no worker is reported without breaking the stream.
 
         Given:
             A subscriber being iterated, and a service whose info
-            lookup returns nothing.
+            lookup returns nothing or raises an unexpected error.
         When:
             The service is announced, followed by a valid one.
         Then:
-            It should log only a DEBUG record with the
-            ``unresolvable`` reason, and still yield the valid worker.
+            It should log one record at the level the skip reason
+            calls for, with the failure's traceback only for an
+            unexpected error, and still yield the valid worker.
         """
         # Arrange
         caplog.set_level(logging.DEBUG, logger=lan.__name__)
         subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        vanished = _record()
+        skipped = _record()
         uid = uuid.uuid4()
+        collected = asyncio.create_task(_collect(subscriber, 1))
+        patch = mocker.patch.object(subscriber_driver, "resolve", side_effect=lookup)
 
         # Act
-        collected = asyncio.create_task(_collect(subscriber, 1))
-        await subscriber_driver.unresolved(vanished)
+        await subscriber_driver.added(skipped)
+        mocker.stop(patch)
         await subscriber_driver.added(_record(uid))
         (event,) = await collected
 
         # Assert
         assert event.metadata.uid == uid
         (record,) = _logged(caplog)
-        assert record.levelno == logging.DEBUG
-        assert getattr(record, "wool.discovery.reason") == "unresolvable"
-        assert getattr(record, "wool.discovery.service") == vanished.name
-
-    @pytest.mark.asyncio
-    async def test___aiter___should_log_the_traceback_when_a_lookup_fails(
-        self, subscriber_driver, caplog, mocker: MockerFixture
-    ):
-        """Test an unexpected failure is reported rather than swallowed.
-
-        Given:
-            A subscriber being iterated, and a service whose info
-            lookup raises an unexpected error.
-        When:
-            The service is announced, followed by a valid one.
-        Then:
-            It should log an ERROR with the ``error`` reason and the
-            failure's traceback, and still yield the valid worker.
-        """
-        # Arrange
-        caplog.set_level(logging.DEBUG, logger=lan.__name__)
-        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        broken = _record()
-        uid = uuid.uuid4()
-        resolve = subscriber_driver.resolve
-
-        def failing(name):
-            if name == broken.name:
-                raise RuntimeError("lookup failed")
-            return resolve(name)
-
-        mocker.patch.object(subscriber_driver, "resolve", side_effect=failing)
-
-        # Act
-        collected = asyncio.create_task(_collect(subscriber, 1))
-        await subscriber_driver.added(broken)
-        await subscriber_driver.added(_record(uid))
-        (event,) = await collected
-
-        # Assert
-        assert event.metadata.uid == uid
-        (record,) = _logged(caplog)
-        assert record.levelno == logging.ERROR
-        assert getattr(record, "wool.discovery.reason") == "error"
-        assert record.exc_info is not None
-        assert isinstance(record.exc_info[1], RuntimeError)
+        assert record.levelno == level
+        assert getattr(record, "wool.discovery.reason") == reason
+        assert getattr(record, "wool.discovery.service") == skipped.name
+        assert (record.exc_info is not None) == (reason == "error")
 
     @pytest.mark.asyncio
     async def test___aiter___should_warn_and_skip_when_record_only_link_local(

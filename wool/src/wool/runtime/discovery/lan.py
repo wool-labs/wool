@@ -767,7 +767,7 @@ class LanDiscovery(Discovery):
                         _log.warning(
                             "Skipped malformed discovery record %r: %s",
                             name,
-                            error,
+                            str(error),
                             extra=_dropped("malformed", name),
                         )
                         return None
