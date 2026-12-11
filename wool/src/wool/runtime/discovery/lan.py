@@ -40,11 +40,15 @@ from wool.utilities.afilter import afilter
 
 _log = logging.getLogger(__name__)
 
+_LINK_LOCAL_REMEDY: Final = (
+    "which cannot be dialed without a zone index; advertise a routable "
+    "address, e.g., through advertise_host"
+)
+
 _LINK_LOCAL_WARNING: Final = (
     "Skipped a LAN discovery record whose only addresses are link-local "
-    "IPv6, which cannot be dialed without a zone index; advertise a "
-    "routable address, e.g., through advertise_host. Each skipped record "
-    "is logged on the wool.runtime.discovery.lan logger."
+    f"IPv6, {_LINK_LOCAL_REMEDY}. Each skipped record is logged on the "
+    "wool.runtime.discovery.lan logger."
 )
 
 
@@ -93,15 +97,25 @@ class LinkLocalAdvertisementWarning(WoolWarning):
     Escalating the category to an error, e.g., with
     ``warnings.simplefilter("error", LinkLocalAdvertisementWarning)``
     or a filter on `WoolWarning`, turns the skip into a hard failure:
-    the subscription raises the warning, naming the record. Subscribers
-    sharing a namespace share one subscription, so this ends every
-    iteration of it, and a `WorkerPool` discovering workers through it
-    fails its later dispatches until it is re-entered. Any peer on the
-    namespace can trigger it. The warning is issued by the subscriber's
-    listener, attributed to this module rather than to the consuming
-    code, so install the filter process-wide before discovery starts
-    rather than scoping it to a calling module or to a
-    `warnings.catch_warnings` block around the iteration.
+    the subscription raises the warning, naming the record. Match the
+    filter on the category rather than the message: the issued text is
+    the fixed one above, not the record-specific text the subscription
+    raises. Subscribers sharing a namespace share one subscription, so
+    this ends every iteration of it, and any peer on the namespace can
+    trigger it. A `WorkerPool` discovering workers through it stops
+    tracking membership: workers it already admitted stay
+    dispatchable, and the warning is raised in place of
+    `~wool.NoWorkersAvailable` or a quorum timeout, or from leaving the pool,
+    once that membership no longer serves.
+
+    The warning is issued by the subscriber's listener, attributed to
+    this module rather than to the consuming code, so install the
+    filter process-wide before discovery starts rather than scoping it
+    to a calling module or to a `warnings.catch_warnings` block around
+    the iteration. Filters are per process and are not carried into
+    worker processes, so a worker that discovers workers for nested
+    dispatch skips and warns unless the filter is installed in that
+    process too.
     """
 
 
@@ -522,8 +536,10 @@ class LanDiscovery(Discovery):
         `~wool.runtime.discovery.pool.SubscriberMeta`.
 
         A record that yields no worker is skipped rather than ending the
-        subscription, and logged once on the ``wool.runtime.discovery.lan``
-        logger. The log record's ``extra`` carries
+        subscription, unless a warnings filter escalates
+        `LinkLocalAdvertisementWarning`, in which case the iteration
+        raises it. Each skip is logged once on the
+        ``wool.runtime.discovery.lan`` logger. The log record's ``extra`` carries
         ``wool.discovery.backend`` (``"lan"``), ``wool.discovery.service``
         (the record's service name) and ``wool.discovery.reason``, at a
         level that fits the reason:
@@ -731,7 +747,7 @@ class LanDiscovery(Discovery):
                     except LinkLocalAdvertisementWarning as warning:
                         _log.warning(
                             "Skipped link-local discovery record: %s",
-                            warning,
+                            str(warning),
                             extra=_dropped("link-local", name),
                         )
                         try:
@@ -742,7 +758,9 @@ class LanDiscovery(Discovery):
                             )
                         except LinkLocalAdvertisementWarning:
                             # Without its traceback, the queued warning does
-                            # not keep this listener alive.
+                            # not pin this frame, and the listener through
+                            # it, while it waits; raising it gives it a new
+                            # traceback through the iteration's frame.
                             await self._event_queue.put(warning.with_traceback(None))
                         return None
                     except ValueError as error:
@@ -973,9 +991,7 @@ def _advertised_address(info: ServiceInfo) -> str:
         listed = ", ".join(str(address) for address in ipv6)
         raise LinkLocalAdvertisementWarning(
             f"LAN discovery record {info.name!r} advertises only link-local "
-            f"IPv6 addresses ({listed}), which cannot be dialed without a "
-            "zone index; advertise a routable address, e.g., through "
-            "advertise_host"
+            f"IPv6 addresses ({listed}), {_LINK_LOCAL_REMEDY}"
         )
     raise ValueError(f"Service record carries no address: {info.name!r}")
 

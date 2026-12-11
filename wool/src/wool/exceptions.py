@@ -33,4 +33,9 @@ class WoolWarning(Warning):
         import wool
 
         warnings.filterwarnings("error", category=wool.WoolWarning)
+
+    The filter includes `~wool.LinkLocalAdvertisementWarning`, which a
+    peer on a LAN discovery namespace can trigger and which, escalated,
+    ends that namespace's subscription; see its documentation before
+    promoting every category.
     """

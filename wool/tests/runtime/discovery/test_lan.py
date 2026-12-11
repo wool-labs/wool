@@ -2359,28 +2359,34 @@ class TestLanDiscoverySubscriber:
         assert getattr(record, "wool.discovery.reason") == "link-local"
         assert getattr(record, "wool.discovery.service") == link_local.name
 
+    @pytest.mark.parametrize(
+        "category",
+        [LinkLocalAdvertisementWarning, wool.WoolWarning],
+        ids=["link-local", "wool-warning"],
+    )
     @pytest.mark.asyncio
     async def test___aiter___should_raise_when_link_local_warning_escalated(
-        self, subscriber_driver
+        self, subscriber_driver, category
     ):
         """Test an escalated link-local warning fails the iteration.
 
         Given:
             A subscriber being iterated under a warnings filter that
-            escalates LinkLocalAdvertisementWarning to an error.
+            escalates LinkLocalAdvertisementWarning, or the umbrella
+            wool.WoolWarning category, to an error.
         When:
             A record whose only address is link-local IPv6 is
             announced.
         Then:
-            It should raise LinkLocalAdvertisementWarning to the
-            consumer instead of skipping the record.
+            It should raise LinkLocalAdvertisementWarning, naming the
+            record, to the consumer instead of skipping the record.
         """
         # Arrange
         subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
         link_local = _record(addresses=("fe80::1",))
 
         with warnings.catch_warnings():
-            warnings.simplefilter("error", LinkLocalAdvertisementWarning)
+            warnings.simplefilter("error", category)
             collected = asyncio.create_task(_collect(subscriber, 1))
 
             # Act
@@ -2543,101 +2549,30 @@ class TestLanDiscoverySubscriber:
                 await asyncio.wait_for(consumer, timeout=2.0)
         assert [event.type for event in events] == ["worker-added"]
 
+    @pytest.mark.parametrize("repeat", [True, False], ids=["same", "distinct"])
     @pytest.mark.asyncio
-    async def test___aiter___should_raise_when_wool_warning_escalated(
-        self, subscriber_driver
+    async def test___aiter___should_warn_once_when_link_local_records_repeat(
+        self, subscriber_driver, caplog, repeat
     ):
-        """Test escalating the umbrella category fails the iteration.
-
-        Given:
-            A subscriber being iterated under a warnings filter that
-            escalates every wool.WoolWarning to an error.
-        When:
-            A record whose only address is link-local IPv6 is
-            announced.
-        Then:
-            It should raise LinkLocalAdvertisementWarning to the
-            consumer, since the category subclasses WoolWarning.
-        """
-        # Arrange
-        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        link_local = _record(addresses=("fe80::1",))
-
-        with warnings.catch_warnings():
-            warnings.filterwarnings("error", category=wool.WoolWarning)
-            collected = asyncio.create_task(_collect(subscriber, 1))
-
-            # Act
-            await subscriber_driver.added(link_local)
-
-            # Assert
-            with pytest.raises(LinkLocalAdvertisementWarning, match=link_local.name):
-                await collected
-
-    @pytest.mark.asyncio
-    async def test___aiter___should_warn_once_when_same_link_local_record_repeats(
-        self, subscriber_driver, caplog
-    ):
-        """Test the default filter reports a repeated record once.
+        """Test link-local skips share one warning but are each logged.
 
         Given:
             A subscriber being iterated under the default warnings
             action.
         When:
-            The same link-local-only record is announced twice,
-            followed by a valid record.
-        Then:
-            It should record a single LinkLocalAdvertisementWarning
-            while still logging each skip at WARNING.
-        """
-        # Arrange
-        caplog.set_level(logging.DEBUG, logger=lan.__name__)
-        subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
-        link_local = _record(addresses=("fe80::1",))
-
-        # Act
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("default")
-            collected = asyncio.create_task(_collect(subscriber, 1))
-            await subscriber_driver.added(link_local)
-            await subscriber_driver.added(link_local)
-            await subscriber_driver.added(_record())
-            await collected
-
-        # Assert
-        issued = [
-            w for w in caught if issubclass(w.category, LinkLocalAdvertisementWarning)
-        ]
-        assert len(issued) == 1
-        skips = [
-            r
-            for r in _logged(caplog)
-            if getattr(r, "wool.discovery.reason", None) == "link-local"
-        ]
-        assert len(skips) == 2
-
-    @pytest.mark.asyncio
-    async def test___aiter___should_warn_once_when_link_local_records_differ(
-        self, subscriber_driver, caplog
-    ):
-        """Test distinct link-local records share one warning but are each logged.
-
-        Given:
-            A subscriber being iterated under the default warnings
-            action.
-        When:
-            Two different link-local-only records are announced,
-            followed by a valid record.
+            Two link-local-only records are announced, either the same
+            record twice or two distinct records, followed by a valid
+            record.
         Then:
             It should record a single LinkLocalAdvertisementWarning,
             so the warnings registry does not grow per record, and log
-            one WARNING naming each record.
+            one WARNING naming the record for each skip.
         """
         # Arrange
         caplog.set_level(logging.DEBUG, logger=lan.__name__)
         subscriber = LanDiscovery.Subscriber(_TEST_SERVICE_TYPE)
         first = _record(addresses=("fe80::1",))
-        second = _record(addresses=("fe80::1",))
+        second = first if repeat else _record(addresses=("fe80::1",))
 
         # Act
         with warnings.catch_warnings(record=True) as caught:
@@ -2818,31 +2753,3 @@ class TestLanDiscoverySubscriber:
         # Assert
         assert event.type == "worker-added"
         assert event.metadata.identity is None
-
-
-class TestLinkLocalAdvertisementWarning:
-    """Tests for LinkLocalAdvertisementWarning class.
-
-    Fully qualified name:
-    wool.runtime.discovery.lan.LinkLocalAdvertisementWarning
-    """
-
-    def test_link_local_advertisement_warning_should_subclass_wool_warning(self):
-        """Test the warning belongs to wool's umbrella warning category.
-
-        Given:
-            The LinkLocalAdvertisementWarning class exported from wool.
-        When:
-            Its ancestry is inspected.
-        Then:
-            It should be the class the LAN module defines and a
-            subclass of wool.WoolWarning, so a filter on the umbrella
-            category governs it.
-        """
-        # Act
-        category = wool.LinkLocalAdvertisementWarning
-
-        # Assert
-        assert category is LinkLocalAdvertisementWarning
-        assert issubclass(category, wool.WoolWarning)
-        assert issubclass(category, Warning)
