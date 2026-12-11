@@ -16,6 +16,7 @@ from typing import Callable
 from typing import Dict
 from typing import Final
 from typing import Tuple
+from typing import TypeAlias
 from uuid import UUID
 from uuid import uuid4
 
@@ -119,6 +120,10 @@ class LinkLocalAdvertisementWarning(WoolWarning):
     dispatch skips and warns unless the filter is installed in that
     process too.
     """
+
+
+_Delivery: TypeAlias = DiscoveryEvent | LinkLocalAdvertisementWarning
+"""An item the listener queues: an event, or the escalated warning."""
 
 
 # public
@@ -595,7 +600,7 @@ class LanDiscovery(Discovery):
                 error and a record advertising only link-local IPv6
                 addresses arrives.
             """
-            event_queue: Queue[DiscoveryEvent | LinkLocalAdvertisementWarning] = Queue()
+            event_queue: Queue[_Delivery] = Queue()
             service_cache: Dict[str, WorkerMetadata] = {}
 
             aiozc = AsyncZeroconf()
@@ -639,14 +644,14 @@ class LanDiscovery(Discovery):
             """
 
             aiozc: AsyncZeroconf
-            _event_queue: Queue[DiscoveryEvent | LinkLocalAdvertisementWarning]
+            _event_queue: Queue[_Delivery]
             _service_cache: Dict[str, WorkerMetadata]
 
             def __init__(
                 self,
                 service_type: str,
                 aiozc: AsyncZeroconf,
-                event_queue: Queue[DiscoveryEvent | LinkLocalAdvertisementWarning],
+                event_queue: Queue[_Delivery],
                 service_cache: Dict[str, WorkerMetadata],
             ) -> None:
                 self._service_type = service_type
