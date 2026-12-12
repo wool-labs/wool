@@ -4,7 +4,7 @@ A Wool routine is an async function decorated with `@wool.routine` that can be e
 
 ## `@wool.routine` decorator
 
-The `routine` decorator is the primary entry point. It wraps an async function so that calls are intercepted and routed to the worker pool:
+The `routine` decorator is the primary entry point. It wraps an async function so that calls are intercepted and routed to the worker pool active in the caller's context. A routine awaited or iterated where no pool is active raises `wool.NoActiveWorkerPool` (see that exception for details), so enter one with `async with wool.WorkerPool(...)` before using a routine:
 
 ```python
 @wool.routine
