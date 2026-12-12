@@ -740,8 +740,9 @@ def _namespaced_service_type(namespace: str) -> str:
     """Derive a DNS-SD service type from a namespace string.
 
     Produces a deterministic service type by appending a short hash of
-    the namespace to the base ``_wool`` label. The resulting label is
-    at most 13 characters, within the DNS-SD 15-character limit.
+    the namespace to the base ``_wool`` label. The resulting label,
+    ``_wool-`` plus six hex digits, is 12 characters; the 11 after the
+    underscore are within the DNS-SD 15-character limit on service names.
 
     :param namespace:
         The namespace identifier.
