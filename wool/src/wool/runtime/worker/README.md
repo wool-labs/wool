@@ -65,7 +65,7 @@ async with wool.WorkerPool("gpu-capable", spawn=4):
 ```python
 import wool
 
-async with wool.WorkerPool(discovery=wool.LanDiscovery()):
+async with wool.WorkerPool(discovery=wool.LanDiscovery("my-namespace")):
     result = await my_routine()
 ```
 
@@ -74,7 +74,7 @@ async with wool.WorkerPool(discovery=wool.LanDiscovery()):
 ```python
 import wool
 
-async with wool.WorkerPool(spawn=4, discovery=wool.LanDiscovery()):
+async with wool.WorkerPool(spawn=4, discovery=wool.LanDiscovery("my-namespace")):
     result = await my_routine()
 ```
 
@@ -84,11 +84,11 @@ async with wool.WorkerPool(spawn=4, discovery=wool.LanDiscovery()):
 > import wool
 >
 > # Spawn 4 local workers, accept up to 4 more from discovery (8 total)
-> async with wool.WorkerPool(spawn=4, lease=4, discovery=wool.LanDiscovery()):
+> async with wool.WorkerPool(spawn=4, lease=4, discovery=wool.LanDiscovery("my-namespace")):
 >     result = await my_routine()
 >
 > # Durable pool capped at 10 discovered workers
-> async with wool.WorkerPool(discovery=wool.LanDiscovery(), lease=10):
+> async with wool.WorkerPool(discovery=wool.LanDiscovery("my-namespace"), lease=10):
 >     result = await my_routine()
 > ```
 
@@ -118,7 +118,7 @@ A standalone worker deployed to serve off-host, e.g., a container or VM that out
 ```python
 worker = LocalWorker(host="0.0.0.0")
 await worker.start()
-async with LanDiscovery("my-pool").publisher as publisher:
+async with LanDiscovery("my-namespace").publisher as publisher:
     await publisher.publish("worker-added", worker.metadata)
     ...
 ```
