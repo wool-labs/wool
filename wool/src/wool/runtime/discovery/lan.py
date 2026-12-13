@@ -73,17 +73,28 @@ class LanDiscovery(Discovery):
     as workers come and go. No central coordinator required.
 
     Each instance is scoped to a namespace that determines the DNS-SD
-    service type used for registration and browsing. Only publishers
-    and subscribers sharing the same namespace see each other's
-    announcements. When no namespace is provided, a UUID-based
-    namespace is auto-generated so that each instance is isolated by
-    default.
+    service type used for registration and browsing, of the form
+    ``_wool-<hash>._tcp.local.`` with ``<hash>`` derived from the
+    namespace. Publishers and subscribers sharing a namespace see each
+    other's announcements. Those on different namespaces do not, unless
+    the two namespaces happen to derive the same service type: the hash
+    is short, so a collision is unlikely but possible.
+
+    An instance constructed with an omitted or empty namespace is
+    isolated, barring such a collision: it draws a fresh random
+    namespace that no other instance draws, in this process or any
+    other. That namespace, through the service type derived from it,
+    is shared only by the instance, its copies, the publishers and
+    subscribers it creates, wherever they are pickled to (e.g., a
+    pool's workers), and instances constructed with its
+    `LanDiscovery.namespace`. Pools and workers constructed
+    independently, in different processes or on different hosts, must
+    pass the same explicit, non-empty namespace to discover each other.
 
     :param namespace:
-        Namespace identifier for discovery isolation. Publishers
-        and subscribers using the same namespace will see each
-        other's worker announcements. Defaults to a UUID-based
-        auto-generated namespace.
+        Namespace that selects the service type. When omitted or
+        empty, a fresh random namespace is drawn, isolating the
+        instance as described above.
     :param advertise_host:
         Controls the host advertised in worker announcements.
 
@@ -110,14 +121,14 @@ class LanDiscovery(Discovery):
 
     .. code-block:: python
 
-        async with LanDiscovery("my-pool").publisher as publisher:
+        async with LanDiscovery("my-namespace").publisher as publisher:
             await publisher.publish("worker-added", metadata)
 
     Example — subscribe to workers:
 
     .. code-block:: python
 
-        discovery = LanDiscovery("my-pool")
+        discovery = LanDiscovery("my-namespace")
         async for event in discovery.subscriber:
             print(f"Discovered worker: {event.metadata}")
 
@@ -125,7 +136,7 @@ class LanDiscovery(Discovery):
 
     .. code-block:: python
 
-        discovery = LanDiscovery("my-pool", advertise_host="10.0.0.5")
+        discovery = LanDiscovery("my-namespace", advertise_host="10.0.0.5")
     """
 
     _namespace: Final[str]

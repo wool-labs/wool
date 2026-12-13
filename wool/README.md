@@ -270,7 +270,7 @@ async with wool.WorkerPool("gpu-capable", spawn=4):
 **Durable** — connect to workers already running on the network:
 
 ```python
-async with wool.WorkerPool(discovery=wool.LanDiscovery()):
+async with wool.WorkerPool(discovery=wool.LanDiscovery("my-namespace")):
     result = await my_routine()
 ```
 
@@ -279,7 +279,7 @@ A durable pool borrows a local namespace through `wool.LocalDiscovery.Subscriber
 **Hybrid** — spawn local workers and discover remote ones:
 
 ```python
-async with wool.WorkerPool(spawn=4, discovery=wool.LanDiscovery()):
+async with wool.WorkerPool(spawn=4, discovery=wool.LanDiscovery("my-namespace")):
     result = await my_routine()
 ```
 
@@ -289,11 +289,11 @@ async with wool.WorkerPool(spawn=4, discovery=wool.LanDiscovery()):
 
 ```python
 # Spawn 4 local workers, accept up to 4 more from discovery (8 total)
-async with wool.WorkerPool(spawn=4, lease=4, discovery=wool.LanDiscovery()):
+async with wool.WorkerPool(spawn=4, lease=4, discovery=wool.LanDiscovery("my-namespace")):
     result = await my_routine()
 
 # Durable pool capped at 10 discovered workers
-async with wool.WorkerPool(discovery=wool.LanDiscovery(), lease=10):
+async with wool.WorkerPool(discovery=wool.LanDiscovery("my-namespace"), lease=10):
     result = await my_routine()
 ```
 
@@ -343,7 +343,7 @@ Wool ships with two discovery protocols:
 
 - **`LocalDiscovery`** — file-backed IPC for single-machine pools, and the default when no discovery is specified. A namespace's registry has exactly one owner, the entered `LocalDiscovery` instance holding its claim, and publishers and subscribers borrow it. See [Worker discovery](src/wool/runtime/discovery/README.md) and the `LocalDiscovery` docstring for ownership, borrowing and orphaning.
 
-- **`LanDiscovery`** — Zeroconf DNS-SD (`_wool._tcp.local.`) for network-wide discovery. Publishers register, update, and unregister `ServiceInfo` records via `AsyncZeroconf`. Subscribers use `AsyncServiceBrowser` to listen for service changes and convert Zeroconf callbacks into Wool `DiscoveryEvent`s. No central coordinator or shared state is required.
+- **`LanDiscovery`** — Zeroconf DNS-SD for network-wide discovery, on a per-namespace service type (`_wool-<hash>._tcp.local.`). Pools and workers constructed independently must pass the same explicit, non-empty namespace to discover each other; the `LanDiscovery` docstring owns the namespace and isolation contract. Publishers register, update, and unregister `ServiceInfo` records via `AsyncZeroconf`. Subscribers use `AsyncServiceBrowser` to listen for service changes and convert Zeroconf callbacks into Wool `DiscoveryEvent`s. No central coordinator or shared state is required.
 
 Custom discovery protocols are supported via structural subtyping: implement `DiscoveryLike`, or `DiscoverySubscriberLike` alone for a durable pool, and pass it to `WorkerPool`; see [Worker discovery](src/wool/runtime/discovery/README.md).
 

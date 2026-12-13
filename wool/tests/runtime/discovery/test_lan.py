@@ -1,5 +1,7 @@
 import asyncio
 import os
+import pickle
+import re
 import socket
 import uuid
 import warnings
@@ -102,15 +104,17 @@ class _SubscriberDriver:
         self._service_type = service_type
         self._records: dict[str, ServiceInfo] = {}
         self._listeners: list[object] = []
+        self.browsed: list[str] = []
         self.browsing = asyncio.Event()
 
     def resolve(self, name: str) -> ServiceInfo | None:
         """Answer what the subscriber's service-info lookup would."""
         return self._records.get(name)
 
-    def attach(self, listener) -> None:
-        """Record the listener the subscriber installed on its browser."""
+    def attach(self, listener, service_type: str) -> None:
+        """Record the listener and service type the subscriber browses."""
         self._listeners.append(listener)
+        self.browsed.append(service_type)
         self.browsing.set()
 
     async def _announce(self, callback: str, info: ServiceInfo) -> None:
@@ -167,7 +171,7 @@ def subscriber_driver(mocker: MockerFixture):
     mocker.patch.object(lan, "AsyncZeroconf", return_value=aiozc)
 
     def browse(zc, service_type, listener, *args, **kwargs):
-        driver.attach(listener)
+        driver.attach(listener, service_type)
         browser = mocker.MagicMock()
         browser.async_cancel = mocker.AsyncMock()
         return browser
@@ -431,6 +435,181 @@ class TestLanDiscovery:
             service_info = publisher.services[str(metadata.uid)]
             assert service_info.addresses == [socket.inet_aton("10.4.5.6")]
 
+    @pytest.mark.parametrize(
+        "namespace", [None, ""], ids=["namespace-omitted", "namespace-empty"]
+    )
+    def test_publisher_should_use_distinct_service_types_when_namespace_unset(
+        self, namespace
+    ):
+        """Test separately constructed default instances are isolated.
+
+        Given:
+            Two LanDiscovery instances constructed separately with an
+            omitted or empty namespace
+        When:
+            Their publishers' service types are read
+        Then:
+            It should give each a different service type.
+        """
+        # Arrange
+        a = LanDiscovery(namespace)
+        b = LanDiscovery(namespace)
+
+        # Act
+        service_type_a = a.publisher.service_type
+        service_type_b = b.publisher.service_type
+
+        # Assert
+        assert service_type_a != service_type_b
+
+    @given(namespace=st.text(min_size=1))
+    @settings(max_examples=100)
+    def test_publisher_should_share_service_type_when_namespace_arbitrary(
+        self, namespace
+    ):
+        """Test service type derivation is deterministic over namespaces.
+
+        Given:
+            Any non-empty namespace string, including arbitrary Unicode
+            and whitespace
+        When:
+            Two LanDiscovery instances are constructed separately with
+            that namespace and their publishers' service types are read
+        Then:
+            It should give both the same service type.
+        """
+        # Arrange
+        a = LanDiscovery(namespace)
+        b = LanDiscovery(namespace)
+
+        # Act
+        service_type_a = a.publisher.service_type
+        service_type_b = b.publisher.service_type
+
+        # Assert
+        assert service_type_a == service_type_b
+
+    def test_publisher_should_use_pinned_service_type_when_namespace_explicit(
+        self,
+    ):
+        """Test a known namespace derives a fixed service type.
+
+        Given:
+            A LanDiscovery instance constructed with the namespace
+            "my-namespace"
+        When:
+            Its publisher's service type is read
+        Then:
+            It should be "_wool-266ea5._tcp.local.", a value that
+            does not vary with the process deriving it.
+        """
+        # Arrange
+        discovery = LanDiscovery("my-namespace")
+
+        # Act
+        service_type = discovery.publisher.service_type
+
+        # Assert
+        assert service_type == "_wool-266ea5._tcp.local."
+
+    def test_publisher_should_share_service_type_when_namespace_reused(self):
+        """Test reusing a drawn namespace joins the original's service type.
+
+        Given:
+            A LanDiscovery instance constructed without a namespace, and
+            a second instance constructed with the first's namespace
+        When:
+            Their publishers' service types are read
+        Then:
+            It should give both the same service type.
+        """
+        # Arrange
+        original = LanDiscovery()
+        reused = LanDiscovery(original.namespace)
+
+        # Act
+        service_type_original = original.publisher.service_type
+        service_type_reused = reused.publisher.service_type
+
+        # Assert
+        assert service_type_reused == service_type_original
+
+    @given(namespace=st.one_of(st.none(), st.just(""), st.text(min_size=1)))
+    @settings(max_examples=100)
+    def test_publisher_should_use_valid_dns_sd_service_type_when_namespace_arbitrary(
+        self, namespace
+    ):
+        """Test derived service types are well-formed DNS-SD types.
+
+        Given:
+            A namespace that is omitted, empty, or any non-empty string,
+            including arbitrary Unicode and whitespace
+        When:
+            A LanDiscovery instance is constructed with that namespace
+            and its publisher's service type is read
+        Then:
+            It should be of the form ``_wool-<hash>._tcp.local.``, with
+            ``<hash>`` in lowercase hex and a service label within the
+            DNS-SD 15-character limit.
+        """
+        # Arrange
+        discovery = LanDiscovery(namespace)
+
+        # Act
+        service_type = discovery.publisher.service_type
+
+        # Assert
+        match = re.fullmatch(r"_(wool-[0-9a-f]+)\._tcp\.local\.", service_type)
+        assert match is not None
+        assert len(match.group(1)) <= 15
+
+    @given(namespace=st.one_of(st.none(), st.just(""), st.text(min_size=1)))
+    @settings(max_examples=100)
+    def test_pickle_should_preserve_namespace_when_namespace_arbitrary(self, namespace):
+        """Test a pickled copy stays in the original's namespace.
+
+        Given:
+            A LanDiscovery instance constructed with an omitted, empty,
+            or arbitrary non-empty namespace
+        When:
+            The instance is pickled and unpickled
+        Then:
+            It should have the original's namespace, compare equal to the
+            original, and publish on the original's service type.
+        """
+        # Arrange
+        discovery = LanDiscovery(namespace)
+
+        # Act
+        restored = pickle.loads(pickle.dumps(discovery))
+
+        # Assert
+        assert restored.namespace == discovery.namespace
+        assert restored == discovery
+        assert restored.publisher.service_type == discovery.publisher.service_type
+
+    @given(namespace=st.one_of(st.none(), st.just(""), st.text(min_size=1)))
+    @settings(max_examples=100)
+    def test_publisher_should_preserve_service_type_when_pickled(self, namespace):
+        """Test a pickled publisher stays on its instance's service type.
+
+        Given:
+            The publisher of a LanDiscovery instance constructed with an
+            omitted, empty, or arbitrary non-empty namespace
+        When:
+            The publisher is pickled and unpickled
+        Then:
+            It should have the original publisher's service type.
+        """
+        # Arrange
+        publisher = LanDiscovery(namespace).publisher
+
+        # Act
+        restored = pickle.loads(pickle.dumps(publisher))
+
+        # Assert
+        assert restored.service_type == publisher.service_type
+
     def test_subscriber_with_default_instance(self):
         """Test subscriber property returns Subscriber instance.
 
@@ -449,6 +628,43 @@ class TestLanDiscovery:
 
         # Assert
         assert isinstance(subscriber, DiscoverySubscriberLike)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pickled", [False, True], ids=["direct", "pickled"])
+    async def test_subscriber_should_browse_own_service_type_when_namespace_omitted(
+        self, subscriber_driver, pickled
+    ):
+        """Test a default instance's subscriber browses its publisher's type.
+
+        Given:
+            A LanDiscovery instance constructed without a namespace, and
+            its subscriber, either as created or after a pickle round
+            trip
+        When:
+            The subscriber is iterated
+        Then:
+            It should browse the service type that instance's publisher
+            advertises on.
+        """
+        # Arrange
+        discovery = LanDiscovery()
+        subscriber = discovery.subscriber
+        if pickled:
+            subscriber = pickle.loads(pickle.dumps(subscriber))
+
+        # Act
+        iteration = asyncio.create_task(_collect(subscriber, 1))
+        try:
+            await asyncio.wait_for(subscriber_driver.browsing.wait(), timeout=2.0)
+        finally:
+            iteration.cancel()
+            try:
+                await iteration
+            except asyncio.CancelledError:
+                pass
+
+        # Assert
+        assert subscriber_driver.browsed == [discovery.publisher.service_type]
 
     @pytest.mark.asyncio
     async def test_subscribe_with_default_filter(self, worker_factory):
@@ -569,47 +785,6 @@ class TestLanDiscovery:
         # Assert
         assert len(events) >= 1
         assert all(e.metadata.address.endswith(":50051") for e in events)
-
-    @pytest.mark.asyncio
-    async def test_subscribe_with_namespace_isolation(self, metadata):
-        """Test subscribers on different namespaces are isolated.
-
-        Given:
-            Two LanDiscovery instances with different namespaces, a
-            publisher on namespace A, and a subscriber on namespace B
-        When:
-            The publisher publishes a worker
-        Then:
-            The subscriber on namespace B should not receive the event.
-        """
-        # Arrange
-        discovery_a = LanDiscovery(f"ns-alpha-{uuid.uuid4().hex}")
-        discovery_b = LanDiscovery(f"ns-beta-{uuid.uuid4().hex}")
-        publisher = discovery_a.publisher
-        subscriber = discovery_b.subscriber
-
-        events = []
-
-        async def collect():
-            async for event in subscriber:
-                events.append(event)
-
-        # Act
-        async with publisher:
-            task = asyncio.create_task(collect())
-            await asyncio.sleep(0.1)
-
-            await publisher.publish("worker-added", metadata)
-            await asyncio.sleep(1.0)
-
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-        # Assert
-        assert events == []
 
 
 class TestLanDiscoveryPublisher:
