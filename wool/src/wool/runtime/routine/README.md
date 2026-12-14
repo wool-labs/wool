@@ -30,7 +30,14 @@ async def fib(n: int):
 
 The decorated function, its arguments, returned or yielded values, and exceptions must all be serializable via `cloudpickle`. Avoid unpicklable objects like open file handles, database connections, and locks.
 
-Instance, class, and static methods are all supported. Decorator order does not matter.
+Instance, class, and static methods are all supported. On a `classmethod` or `staticmethod`, `@wool.routine` must be applied innermost, beneath the descriptor:
+
+```python
+class C:
+    @classmethod
+    @wool.routine
+    async def f(cls): ...
+```
 
 ## Task dataclass
 
@@ -39,7 +46,7 @@ Instance, class, and static methods are all supported. Decorator order does not 
 - **id** — unique UUID
 - **callable** — the function to execute
 - **args / kwargs** — serialized arguments
-- **proxy** — the `WorkerProxyLike` that dispatches it, enbables nested routines
+- **proxy** — the `WorkerProxyLike` that dispatches it, enables nested routines
 - **caller** — parent task UUID for nested task tracking, `None` for root tasks
 - **tag** — the routine's definition site (format documented on `Task`)
 
