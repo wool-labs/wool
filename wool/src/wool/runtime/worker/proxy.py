@@ -42,6 +42,8 @@ from wool.runtime.context.var import ContextVar
 from wool.runtime.discovery.base import DiscoveryEvent
 from wool.runtime.discovery.base import DiscoverySubscriberLike
 from wool.runtime.discovery.local import LocalDiscovery
+from wool.runtime.discovery.pool import _bind_readiness
+from wool.runtime.discovery.pool import _BindReadiness
 from wool.runtime.loadbalancer.base import DISPATCHING_LOADBALANCER_DEPRECATION_MESSAGE
 from wool.runtime.loadbalancer.base import DispatchingLoadBalancerLike
 from wool.runtime.loadbalancer.base import LoadBalancerContext
@@ -411,10 +413,11 @@ class WorkerProxy:
         considers itself ready. Defaults to ``1`` — block until at least
         one worker is admitted. Pass a larger integer to require more
         workers, or ``None``/``0`` to disable the gate entirely
-        (``dispatch`` may then raise immediately if no workers have been
-        discovered yet). When ``lazy=True`` (default), the quorum wait is
-        deferred to the first dispatch; with ``lazy=False`` it blocks at
-        context entry.
+        (``dispatch`` may then raise if no workers have been discovered
+        yet, after a bounded wait for the subscription to bind; see the
+        `~wool.DiscoveryNamespaceNotFound` entry below). When ``lazy=True``
+        (default), the quorum wait is deferred to the first dispatch;
+        with ``lazy=False`` it blocks at context entry.
     :param quorum_timeout:
         Seconds to wait for ``quorum`` workers to be discovered before
         raising `asyncio.TimeoutError`. Only meaningful when
@@ -466,12 +469,18 @@ class WorkerProxy:
         so a caller must not attach state to it or read its traceback
         as the record of one report.
 
-        A positive ``quorum`` is what makes the report prompt: it is
-        the only wait the cause can arrive in. With ``quorum`` of
-        ``None`` or ``0`` there is no such wait, so a dispatch issued
-        before the subscription has failed still reports
-        `NoWorkersAvailable`, and the cause reaches the dispatch after
-        it, or teardown.
+        A failed bind is reported from the first dispatch it denies,
+        whatever the ``quorum``: a dispatch the balancer declines for
+        want of membership first waits for the subscription to have
+        either bound or failed. That wait is bounded by the subscriber's
+        first step, so it is exact for a subscriber that binds before it
+        first suspends, as the subscribers wool ships do. A subscriber
+        that suspends before its bind can fail has not failed yet when
+        the first dispatch is decided, which then reports
+        `NoWorkersAvailable`, as does a subscriber still being torn down
+        by another proxy that shared it; the cause reaches a later
+        dispatch, or `stop` when no dispatch reports it after the
+        subscription has failed.
     :raises BaseException:
         Whatever else killed the subscription, by the same route. The
         held failure is whatever the subscriber raised, and this proxy
@@ -799,6 +808,9 @@ class WorkerProxy:
                     "pool_uri, discovery_event_stream, or workers"
                 )
         self._sentinel_task: asyncio.Task[None] | None = None
+        #: This run's bind readiness, published to its sentinel; see
+        #: `_BindReadiness`.
+        self._bind_ready: _BindReadiness | None = None
         #: What this proxy has already reported about its sentinel's
         #: death, and the chaining state a re-raise must not accumulate.
         #: Holding the instance is also what marks it reported, so
@@ -1071,7 +1083,14 @@ class WorkerProxy:
             # fresh one.
             self._handshake_throttle = _HandshakeWarningThrottle()
             self._workers_changed = asyncio.Event()
-            self._sentinel_task = asyncio.create_task(self._worker_sentinel())
+            readiness = self._bind_ready = _BindReadiness()
+            self._sentinel_task = asyncio.create_task(self._worker_sentinel(readiness))
+            # So one future answers a waiting dispatch either way; see
+            # `_await_bind`.
+            self._sentinel_task.add_done_callback(lambda _: readiness.end())
+            # Scheduled behind the sentinel's first step; see
+            # `_BindReadiness`.
+            asyncio.get_running_loop().call_soon(readiness.arm)
             # Pushed as an exit rather than a callback, so teardown can
             # see whether an exception is already being reported and
             # decline to displace it; see `_cancel_sentinel`.
@@ -1218,7 +1237,9 @@ class WorkerProxy:
             discovery error; see `WorkerProxy`.
         :raises ~wool.DiscoveryNamespaceNotFound:
             If the discovery subscription this proxy's membership comes
-            from has failed **and** the balancer then finds no candidate.
+            from has failed, or fails while a dispatch the balancer
+            declined waits on its bind, **and** the balancer finds no
+            candidate.
             Reporting no workers would name the consequence of a lost
             namespace and leave its cause to be guessed. A dispatch the
             membership can still serve is served: discovery is a
@@ -1248,40 +1269,57 @@ class WorkerProxy:
                     raise RuntimeError(self._state.value)
 
         # Bound once: a dispatch in flight across a `stop` outlives the
-        # attribute, which `_reset_state` nulls.
+        # attributes, which `_reset_state` nulls.
         context = self._loadbalancer_context
         assert context is not None
-        # Balancer kind was resolved in start(); branch on the cached flag
-        # rather than a per-dispatch structural isinstance.
+        sentinel, readiness = self._sentinel_task, self._bind_ready
         try:
-            if self._delegating:
-                delegating = cast(LoadBalancerLike, self._loadbalancer_service)
-                return await self._delegate_dispatch(delegating, task, timeout)
-            dispatching = cast(DispatchingLoadBalancerLike, self._loadbalancer_service)
-            return await dispatching.dispatch(task, context=context, timeout=timeout)
-        except NoWorkersAvailable:
-            # Consulted after the balancer declines rather than before
-            # it runs. Discovery is a membership feed and not the data
-            # plane, so a subscription that died leaves the workers it
-            # already reported alive and dispatchable, and pre-empting
-            # here made a dispatch fatal that had a worker to use.
-            #
-            # Substituted only when the membership is what is missing.
-            # A balancer that declined while this proxy still holds
-            # workers exhausted them in the data plane, and the
-            # `NoWorkersAvailable` it raised carries the chain
-            # explaining why — which the subscription's failure, raised
-            # in its place, would discard.
-            #
-            # Both balancer kinds pass through here: the delegating kind
-            # raises this itself when its candidates run out, and the
-            # dispatching kind is handed the context whole and raises it
-            # out of this proxy's sight.
-            if context.workers:
-                raise
-            failure = self._sentinel_failure
-            if failure is None:
-                raise
+            # Balancer kind was resolved in start(); branch on the cached flag
+            # rather than a per-dispatch structural isinstance.
+            try:
+                if self._delegating:
+                    delegating = cast(LoadBalancerLike, self._loadbalancer_service)
+                    return await self._delegate_dispatch(delegating, task, timeout)
+                dispatching = cast(
+                    DispatchingLoadBalancerLike, self._loadbalancer_service
+                )
+                return await dispatching.dispatch(task, context=context, timeout=timeout)
+            except NoWorkersAvailable as error:
+                # Consulted after the balancer declines rather than before
+                # it runs. Discovery is a membership feed and not the data
+                # plane, so a subscription that died leaves the workers it
+                # already reported alive and dispatchable, and pre-empting
+                # here made a dispatch fatal that had a worker to use.
+                #
+                # Substituted only when the membership is what is missing.
+                # A balancer that declined while this proxy still holds
+                # workers exhausted them in the data plane, and the
+                # `NoWorkersAvailable` it raised carries the chain
+                # explaining why — which the subscription's failure, raised
+                # in its place, would discard.
+                #
+                # Both balancer kinds pass through here: the delegating kind
+                # raises this itself when its candidates run out, and the
+                # dispatching kind is handed the context whole and raises it
+                # out of this proxy's sight.
+                if context.workers:
+                    raise
+                # Held past the handler so the wait below runs clear of it.
+                declined = error
+            try:
+                failure = await self._await_bind(sentinel, readiness)
+                if failure is None:
+                    raise declined
+            finally:
+                # The decline's traceback holds this frame, which would hold
+                # the decline: a cycle pinning the task and the balancer's
+                # frames until a collection, on every exit from the wait.
+                del declined
+        finally:
+            # Every exit's traceback holds this frame: cleared so a caller
+            # keeping the exception does not keep the run's sentinel, and
+            # what it may die of, past `stop`.
+            del sentinel, readiness
         # Reported clear of the handler above, which is what
         # `FailureReport` asks of a report whose chaining carries the
         # answer. Under the `except`, the held context would be replaced
@@ -1296,7 +1334,7 @@ class WorkerProxy:
         Read from the task rather than cached from a done callback. A
         callback runs a `asyncio.loop.call_soon` after the task settles,
         which is a window in which the task holds the answer and a cache
-        does not, and a dispatch landing in it would report
+        does not, and a reader landing in it would report
         `NoWorkersAvailable` for a proxy that already knew better.
 
         A sentinel that ended by cancellation has no failure.
@@ -1309,6 +1347,46 @@ class WorkerProxy:
             The sentinel's exception, or ``None``.
         """
         return _task_failure(self._sentinel_task)
+
+    @staticmethod
+    async def _await_bind(
+        sentinel: asyncio.Task[None] | None, readiness: _BindReadiness | None
+    ) -> BaseException | None:
+        """Wait for the subscription to bind or fail, and return its failure.
+
+        Returns at once when the readiness has resolved or the sentinel
+        has ended, and otherwise once the readiness resolves; see
+        `_BindReadiness`.
+
+        :param sentinel:
+            The sentinel task of the run the dispatch belongs to.
+        :param readiness:
+            The readiness that run published to its sentinel.
+        :returns:
+            What killed the sentinel, or ``None`` if nothing has; see
+            `_task_failure`.
+
+        .. rubric:: Implementation notes
+
+        `start` ends the readiness with the sentinel, so the one future
+        answers either way: a successful bind resolves it, and a failed
+        one ends the sentinel. The sentinel's route is a backstop, so
+        the wait stays bounded even if the sentinel ends before an
+        iteration it started has released its claim. Waiting on the one
+        future also keeps each waiter's callback off the sentinel, whose
+        list would otherwise grow with every dispatch waiting at once.
+        """
+        if (
+            sentinel is not None
+            and readiness is not None
+            and not sentinel.done()
+            and not readiness.future.done()
+        ):
+            # `wait` rather than awaiting it: it does not cancel the
+            # future, so a dispatch cancelled here leaves the run as it
+            # found it.
+            await asyncio.wait({readiness.future})
+        return _task_failure(sentinel)
 
     async def _delegate_dispatch(
         self,
@@ -1579,7 +1657,7 @@ class WorkerProxy:
         `FailureReport`.
 
         :param failure:
-            What the sentinel died of, from `_sentinel_failure`.
+            What the sentinel died of; see `_task_failure`.
         :raises BaseException:
             ``failure``, always.
         """
@@ -1643,9 +1721,8 @@ class WorkerProxy:
 
         A failure that already reached a caller is not raised again. The
         quorum wait and `dispatch` report the cause where the caller
-        asked for the membership; teardown exists to report it when
-        neither ran, which is the proxy configured with no quorum that
-        never dispatched. Raising it twice would replace whatever the
+        asked for the membership; teardown reports it when no caller
+        has; see `WorkerProxy`. Raising it twice would replace whatever the
         caller's own block was failing with — that exception surviving
         only as a ``__context__`` — for nothing they had not been told.
 
@@ -1759,6 +1836,7 @@ class WorkerProxy:
         # pins its traceback and everything that traceback reaches.
         self._sentinel_task = None
         self._sentinel_report = None
+        self._bind_ready = None
 
     async def _evict(
         self,
@@ -1810,8 +1888,12 @@ class WorkerProxy:
                 exc_info=True,
             )
 
-    async def _worker_sentinel(self):
+    async def _worker_sentinel(self, readiness: _BindReadiness):
         """Run the reconcile loop, waking the quorum wait when it ends.
+
+        Publishes ``readiness`` before anything else, in this task's own
+        context, so each subscription the reconcile loop starts claims
+        it; see `_BindReadiness`.
 
         The wake is the load-bearing half of the sentinel's ending.
         Every other setter of that event is on a path this task owns, so
@@ -1825,6 +1907,7 @@ class WorkerProxy:
         it would make the task hold the proxy that holds the task. The
         event says only that something ended; the task carries what.
         """
+        _bind_readiness.set(readiness)
         try:
             await self._reconcile_workers()
         finally:
