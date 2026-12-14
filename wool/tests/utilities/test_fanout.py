@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Iterable
 
 import pytest
 
@@ -21,6 +22,31 @@ class _Source:
     async def _gen(self):
         for item in self._items:
             yield item
+
+
+async def _parked_source(started: asyncio.Event | None = None):
+    """Set ``started``, if given, then park without yielding."""
+    if started is not None:
+        started.set()
+    await asyncio.Event().wait()
+    yield  # pragma: no cover — makes this an async generator
+
+
+async def _failing_source(message: str, *, prime: Iterable[str] = ()):
+    """Yield ``prime``, then raise `RuntimeError` with ``message``.
+
+    With no ``prime`` it raises before it first suspends.
+    """
+    for item in prime:
+        yield item
+    raise RuntimeError(message)
+
+
+def _first_step(fanout: Fanout) -> asyncio.Future[None]:
+    """Return a future the fanout's first-step callback resolves."""
+    future = asyncio.get_running_loop().create_future()
+    fanout.add_first_step_callback(lambda: future.set_result(None))
+    return future
 
 
 class TestFanout:
@@ -275,6 +301,491 @@ class TestFanout:
 
         # Assert
         assert called == []
+
+    def test_closed_should_report_false_when_the_source_is_unpulled(self):
+        """Test a fresh fanout does not report itself closed.
+
+        Given:
+            A Fanout whose source has not been pulled.
+        When:
+            The closed property is read.
+        Then:
+            It should be False.
+        """
+        # Arrange
+        fanout = Fanout(_Source("a"))
+
+        # Act & assert
+        assert fanout.closed is False
+
+    @pytest.mark.asyncio
+    async def test_closed_should_report_true_when_the_source_is_exhausted(self):
+        """Test an exhausted source leaves the fanout closed.
+
+        Given:
+            A Fanout over an empty source.
+        When:
+            A consumer pulls past the source's end.
+        Then:
+            It should report closed.
+        """
+        # Arrange
+        fanout = Fanout(_Source())
+        consumer = fanout.consumer()
+
+        # Act
+        with pytest.raises(StopAsyncIteration):
+            await anext(consumer)
+
+        # Assert
+        assert fanout.closed is True
+
+    @pytest.mark.asyncio
+    async def test_closed_should_report_true_when_cleaned_up(self):
+        """Test cleanup leaves the fanout closed.
+
+        Given:
+            A Fanout whose source has not been pulled.
+        When:
+            Cleanup is called.
+        Then:
+            It should report closed.
+        """
+        # Arrange
+        fanout = Fanout(_Source("a"))
+
+        # Act
+        await fanout.cleanup()
+
+        # Assert
+        assert fanout.closed is True
+
+    @pytest.mark.asyncio
+    async def test_closed_should_report_true_when_the_source_fails(self):
+        """Test a failing source leaves the fanout closed.
+
+        Given:
+            A Fanout over a source that raises in its first step.
+        When:
+            A consumer pulls and receives the failure.
+        Then:
+            It should report closed.
+        """
+        # Arrange
+        fanout = Fanout(_failing_source("source failed"))
+        consumer = fanout.consumer()
+
+        # Act
+        with pytest.raises(RuntimeError, match="source failed"):
+            await anext(consumer)
+
+        # Assert
+        assert fanout.closed is True
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_not_run_when_nothing_has_pulled(self):
+        """Test the first-step callback does not run before the source is pulled.
+
+        Given:
+            A Fanout with a consumer that has not pulled.
+        When:
+            The event loop runs for several turns.
+        Then:
+            It should not run the callback, nothing having stepped the source.
+        """
+        # Arrange
+        fanout = Fanout(_Source("a"))
+        stepped = _first_step(fanout)
+        fanout.consumer()
+
+        # Act
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        # Assert
+        assert not stepped.done()
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_run_when_the_source_parks(
+        self, task_factory
+    ):
+        """Test the first-step callback runs once a source has first suspended.
+
+        Given:
+            A loop running tasks with the default or the eager task
+            factory, and a Fanout over a source that does setup and then
+            parks without yielding.
+        When:
+            A consumer starts pulling.
+        Then:
+            It should run the callback with the setup already done and no
+            item delivered.
+        """
+        # Arrange
+        with task_factory():
+            started = asyncio.Event()
+            fanout = Fanout(_parked_source(started))
+            stepped = _first_step(fanout)
+            pulling = asyncio.ensure_future(anext(fanout.consumer()))
+
+            try:
+                # Act
+                await asyncio.wait_for(stepped, timeout=5)
+
+                # Assert
+                assert started.is_set()
+                assert not pulling.done()
+            finally:
+                pulling.cancel()
+                await asyncio.gather(pulling, return_exceptions=True)
+                await fanout.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_run_when_the_source_yields_first(self):
+        """Test the first-step callback runs when the first step yields an item.
+
+        Given:
+            A Fanout over a source with items.
+        When:
+            A consumer pulls its first item.
+        Then:
+            It should run the callback.
+        """
+        # Arrange
+        fanout = Fanout(_Source("a", "b"))
+        stepped = _first_step(fanout)
+        consumer = fanout.consumer()
+
+        # Act
+        item = await anext(consumer)
+        await asyncio.wait_for(stepped, timeout=5)
+
+        # Assert
+        assert item == "a"
+        assert stepped.result() is None
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_not_run_when_the_first_step_fails(
+        self, task_factory
+    ):
+        """Test a source failing in its first step never runs the callback.
+
+        Given:
+            A loop running tasks with the default or the eager task
+            factory, and a Fanout over a source that raises before it
+            first suspends.
+        When:
+            A consumer pulls, receives the failure, and the event loop
+            runs for several turns.
+        Then:
+            It should not run the callback, the failure being the answer
+            rather than a successful step.
+        """
+        # Arrange
+        with task_factory():
+            fanout = Fanout(_failing_source("bind failed"))
+            stepped = _first_step(fanout)
+            consumer = fanout.consumer()
+
+            try:
+                # Act
+                with pytest.raises(RuntimeError, match="bind failed"):
+                    await anext(consumer)
+                for _ in range(5):
+                    await asyncio.sleep(0)
+
+                # Assert
+                assert not stepped.done()
+            finally:
+                await fanout.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_run_when_added_after_the_step(
+        self,
+    ):
+        """Test a callback added after the first step still runs.
+
+        Given:
+            A Fanout whose source has already been stepped by one
+            consumer.
+        When:
+            A second consumer joins and a callback is added.
+        Then:
+            It should run the callback on a later loop turn.
+        """
+        # Arrange
+        fanout = Fanout(_Source("a", "b"))
+        assert await anext(fanout.consumer()) == "a"
+        await asyncio.sleep(0)
+
+        # Act
+        fanout.consumer()
+        stepped = _first_step(fanout)
+        ran_synchronously = stepped.done()
+
+        # Assert
+        assert not ran_synchronously
+        await asyncio.wait_for(stepped, timeout=5)
+        assert stepped.result() is None
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_not_run_when_cleaned_up_before_a_pull(
+        self,
+    ):
+        """Test cleanup before any pull never runs the first-step callback.
+
+        Given:
+            A Fanout whose source has never been pulled.
+        When:
+            Cleanup is called and the event loop runs for several
+            turns.
+        Then:
+            It should not run the callback, the source never having run.
+        """
+        # Arrange
+        fanout = Fanout(_Source("a"))
+        stepped = _first_step(fanout)
+
+        # Act
+        await fanout.cleanup()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        # Assert
+        assert not stepped.done()
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_run_when_the_source_ends_without_items(
+        self,
+    ):
+        """Test a source that ends in its first step runs the callback.
+
+        Given:
+            A Fanout over a source with no items.
+        When:
+            A consumer pulls past the source's end.
+        Then:
+            It should run the callback, ending cleanly being a step that did
+            not fail.
+        """
+        # Arrange
+        fanout = Fanout(_Source())
+        stepped = _first_step(fanout)
+        consumer = fanout.consumer()
+
+        # Act
+        with pytest.raises(StopAsyncIteration):
+            await anext(consumer)
+        await asyncio.wait_for(stepped, timeout=5)
+
+        # Assert
+        assert stepped.result() is None
+        assert fanout.closed is True
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_not_run_when_source_raises_cancelled(
+        self,
+    ):
+        """Test a source raising CancelledError itself never runs the callback.
+
+        Given:
+            A Fanout over a source that raises CancelledError in its
+            first step without anything having cancelled it.
+        When:
+            A consumer pulls, receives the failure, and the event loop
+            runs for several turns.
+        Then:
+            It should not run the callback, the source's own cancellation
+            being a failure rather than a clean step.
+        """
+
+        # Arrange
+        async def cancelling_source():
+            raise asyncio.CancelledError()
+            yield  # pragma: no cover — makes this an async generator
+
+        fanout = Fanout(cancelling_source())
+        stepped = _first_step(fanout)
+        consumer = fanout.consumer()
+
+        # Act
+        with pytest.raises(asyncio.CancelledError):
+            await anext(consumer)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        # Assert
+        assert not stepped.done()
+        assert fanout.closed is True
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_run_when_the_source_later_fails(
+        self,
+    ):
+        """Test a failure after a clean first step does not undo the callback.
+
+        Given:
+            A Fanout over a source that yields one item and then raises.
+        When:
+            A consumer pulls the item and then receives the failure.
+        Then:
+            It should have run the callback, the first step having succeeded
+            before the failure.
+        """
+
+        # Arrange
+        fanout = Fanout(_failing_source("source failed", prime=["a"]))
+        stepped = _first_step(fanout)
+        consumer = fanout.consumer()
+
+        assert await anext(consumer) == "a"
+
+        # Act
+        with pytest.raises(RuntimeError, match="source failed"):
+            await anext(consumer)
+
+        # Assert
+        assert stepped.done()
+        assert stepped.result() is None
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_run_when_the_first_puller_is_cancelled(
+        self,
+    ):
+        """Test cancelling the consumer that started the first pull.
+
+        Given:
+            A Fanout over a source that does setup and then parks, and
+            a consumer whose first pull has started.
+        When:
+            That consumer is cancelled while it waits on the pull.
+        Then:
+            It should still run the callback, the pull belonging to the
+            container rather than to the consumer that started it.
+        """
+        # Arrange
+        started = asyncio.Event()
+        fanout = Fanout(_parked_source(started))
+        stepped = _first_step(fanout)
+        pulling = asyncio.ensure_future(anext(fanout.consumer()))
+        await asyncio.sleep(0)
+
+        try:
+            # Act
+            pulling.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pulling
+            await asyncio.wait_for(stepped, timeout=5)
+
+            # Assert
+            assert started.is_set()
+            assert stepped.result() is None
+        finally:
+            await fanout.cleanup()
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_run_when_cleanup_cancels_the_pull(
+        self,
+    ):
+        """Test cleanup cancelling a parked first pull does not undo its step.
+
+        Given:
+            A Fanout over a source that parks, whose first pull has
+            stepped it and run the first-step callback.
+        When:
+            Cleanup cancels that still-parked pull, and a callback is
+            added afterwards.
+        Then:
+            It should run that callback and close the fanout, the
+            teardown not undoing a step that succeeded.
+        """
+        # Arrange
+        fanout = Fanout(_parked_source())
+        pulling = asyncio.ensure_future(anext(fanout.consumer()))
+        await asyncio.wait_for(_first_step(fanout), timeout=5)
+
+        # Act
+        await fanout.cleanup()
+        stepped = _first_step(fanout)
+
+        # Assert
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(pulling, timeout=5)
+        await asyncio.wait_for(stepped, timeout=5)
+        assert fanout.closed is True
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_not_run_when_cleanup_precedes_the_step(
+        self,
+    ):
+        """Test cleanup cancelling the first pull before it ran.
+
+        Given:
+            A Fanout whose first pull has been started by a consumer
+            but has not yet stepped the source.
+        When:
+            Cleanup is called before that pull runs, and the event loop
+            runs for several turns.
+        Then:
+            It should not run the callback and leave the source unstarted, a
+            pull cancelled before it ran having stepped nothing.
+        """
+        # Arrange
+        set_up = False
+
+        async def tracked_source():
+            nonlocal set_up
+            set_up = True
+            yield "a"
+
+        fanout = Fanout(tracked_source())
+        stepped = _first_step(fanout)
+        pulling = asyncio.ensure_future(anext(fanout.consumer()))
+        # One turn lets the consumer start the pull, whose own first
+        # step is then queued behind this task.
+        await asyncio.sleep(0)
+
+        # Act
+        await fanout.cleanup()
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        # Assert
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(pulling, timeout=5)
+        assert not set_up
+        assert not stepped.done()
+
+    @pytest.mark.asyncio
+    async def test_add_first_step_callback_should_run_once_for_concurrent_consumers(
+        self,
+    ):
+        """Test concurrent pulls run the first-step callback once.
+
+        Given:
+            A Fanout over a source with several items and a first-step
+            callback added before any pull.
+        When:
+            Three consumers each pull every item concurrently.
+        Then:
+            It should run the callback exactly once, no later pull running
+            it again.
+        """
+        # Arrange
+        fanout = Fanout(_Source("a", "b", "c"))
+        calls = []
+        fanout.add_first_step_callback(lambda: calls.append(None))
+        consumers = [fanout.consumer() for _ in range(3)]
+
+        async def drain(consumer):
+            return [item async for item in consumer]
+
+        # Act
+        results = await asyncio.gather(*(drain(c) for c in consumers))
+
+        # Assert
+        assert results == [["a", "b", "c"]] * 3
+        assert calls == [None]
 
 
 class TestFanoutConsumer:
@@ -607,15 +1118,7 @@ class TestFanoutConsumer:
         """
 
         # Arrange
-        class _FailingSource:
-            def __aiter__(self):
-                return self._gen()
-
-            async def _gen(self):
-                yield "a"
-                raise RuntimeError("source failed")
-
-        fanout = Fanout(_FailingSource())
+        fanout = Fanout(_failing_source("source failed", prime=["a"]))
         consumer_a = fanout.consumer()
         consumer_b = fanout.consumer()
         assert await anext(consumer_a) == "a"
@@ -647,15 +1150,7 @@ class TestFanoutConsumer:
         """
 
         # Arrange
-        class _FailingSource:
-            def __aiter__(self):
-                return self._gen()
-
-            async def _gen(self):
-                raise RuntimeError("source failed")
-                yield  # pragma: no cover — makes this an async generator
-
-        fanout = Fanout(_FailingSource())
+        fanout = Fanout(_failing_source("source failed"))
         with pytest.raises(RuntimeError, match="source failed"):
             await anext(fanout.consumer())
 
