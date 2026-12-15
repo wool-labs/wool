@@ -85,9 +85,8 @@ class ChainSerializationError(SerializationError):
         )
         # The aggregator's identity is its warnings rather than the atomic
         # error's message/cause/value_repr tuple. Both reconstruct from args.
-        WoolError.__init__(self, *self.warnings)
-        self.cause = None
-        self.value_repr = None
+        super().__init__()
+        self.args = self.warnings
 
     def __str__(self) -> str:
         count = len(self.warnings)
