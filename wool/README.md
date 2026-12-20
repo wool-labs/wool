@@ -323,6 +323,23 @@ The override reaches the routine's nested calls too: the task carries the pool's
 
 `routine` is positional-only and no keyword is reserved, so every argument reaches the routine — including one named `pool` or `routine`. The method raises `TypeError` for a callable that is not `@wool.routine`-decorated, since an undecorated callable would run in the caller's own process, and `RuntimeError` outside the pool's context, where no proxy is prepared.
 
+### Admission hook
+
+`on_admission` gives a pool's owner first access to every worker the pool admits, including workers that join after the pool started. The hook, a plain or coroutine function, is called once per admission with a `wool.AdmittedWorker` handle. `AdmittedWorker.dispatch` sends a routine to that worker alone, bypassing the load balancer, with the same return shape as `WorkerPool.dispatch`. Streams opened through it outlive the hook.
+
+```python
+async def on_admission(worker: wool.AdmittedWorker) -> None:
+    async with asyncio.timeout(30):
+        stream = worker.dispatch(session_anchor, invocation_id)
+        await anext(stream)  # wait until the anchor reports ready
+    registry.hold(worker.uid, stream)
+
+async with wool.WorkerPool(spawn=4, on_admission=on_admission):
+    ...
+```
+
+The worker is a pool member while its hook runs: it counts toward `quorum` and is visible to the load balancer. What the hook controls is ordering on that one worker. A routine the balancer routes there waits until the hook finishes, while routines routed to other workers are not delayed. There is no built-in timeout, so bound the hook yourself, as above. An unbounded hook holds its worker's routed dispatches indefinitely. A hook that raises emits `wool.AdmissionHookWarning`, and the waiting dispatches proceed. A worker that leaves while its hook runs has the hook cancelled, and a targeted dispatch to a worker that has left raises `wool.WorkerDeparted`. See `WorkerProxy`'s `on_admission` parameter for the full contract.
+
 ## Workers
 
 A worker is a separate OS process hosting a gRPC server with three RPCs: `dispatch` (bidirectional streaming for task execution), `stop` (graceful shutdown), and `idle` (how long the worker has had nothing to do). Tasks execute on a dedicated asyncio event loop in a separate daemon thread, so that long-running or CPU-intensive task code does not block the main gRPC event loop. This keeps the worker responsive to new dispatches, stop requests, and concurrent streaming interactions with in-flight tasks.

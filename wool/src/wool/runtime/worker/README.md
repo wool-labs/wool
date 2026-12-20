@@ -330,6 +330,10 @@ async with wool.WorkerPool(spawn=4):
     await my_routine()
 ```
 
+### Admission hook
+
+An optional `on_admission` hook, passed to `WorkerPool` or `WorkerProxy`, runs once for each worker the proxy admits, as soon as the admission gate and the lease accept it. It is not part of the gate. The worker is already a member, visible to the balancer and counted toward `quorum`, and the hook decides nothing about admission. What the hook adds is ordering on that one worker: `WorkerProxy.dispatch` holds a balancer-routed dispatch to the worker until its hook finishes. The hook does its own work through an `AdmittedWorker`, a handle whose targeted dispatches bypass both the balancer and that hold. The hook runs as a task the proxy tracks, so the reconcile loop never waits on it. Eviction cancels it, and so does the proxy's stop. The hook stays in the client process, since it is not part of the proxy's reduction. See the `on_admission` parameter of `WorkerProxy` for the contract.
+
 ### Self-describing connections
 
 Workers are self-describing: each worker advertises its gRPC transport configuration via `ChannelOptions` in its `WorkerMetadata`. When a client discovers a worker, it reads the advertised options and configures its channel to match — message sizes, keepalive intervals, concurrency limits, and compression are all set automatically. There is no separate client-side configuration step; the worker's metadata is the single source of truth for how to connect to it.
