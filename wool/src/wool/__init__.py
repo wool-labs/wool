@@ -56,6 +56,10 @@ from wool.runtime.serializer import CloudpickleSerializer
 from wool.runtime.serializer import Serializer
 from wool.runtime.typing import Factory
 from wool.runtime.typing import UndefinedType
+from wool.runtime.worker.admission import AdmissionHook
+from wool.runtime.worker.admission import AdmissionHookWarning
+from wool.runtime.worker.admission import AdmittedWorker
+from wool.runtime.worker.admission import WorkerDeparted
 from wool.runtime.worker.auth import WorkerCredentials
 from wool.runtime.worker.auth import WorkerCredentialsProvider
 from wool.runtime.worker.base import BoundWorkerFactory
@@ -121,6 +125,9 @@ __worker_service__: Final[contextvars.ContextVar[WorkerService | None]] = (
 )
 
 __all__ = [
+    "AdmissionHook",
+    "AdmissionHookWarning",
+    "AdmittedWorker",
     "AdvertiseHostError",
     "BackpressureContext",
     "BackpressureLike",
@@ -188,6 +195,7 @@ __all__ = [
     "WorkerConnection",
     "WorkerCredentials",
     "WorkerCredentialsProvider",
+    "WorkerDeparted",
     "WorkerFactory",
     "WorkerFactoryLike",
     "WorkerLike",
