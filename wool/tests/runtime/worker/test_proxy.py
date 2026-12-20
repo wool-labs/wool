@@ -923,6 +923,102 @@ def _traceback_depth(error: BaseException) -> int:
     return frames
 
 
+#: Uids `_recording_admission_hook` has been called with. The hook is a
+#: module-level function, so it pickles by reference and a restored copy
+#: would record here too.
+_ADMISSION_HOOK_CALLS: list[uuid.UUID] = []
+
+
+def _recording_admission_hook(worker):
+    """Record the admitted worker's uid in `_ADMISSION_HOOK_CALLS`."""
+    _ADMISSION_HOOK_CALLS.append(worker.uid)
+
+
+def _admission_worker(offset):
+    """Build compatible worker metadata at an address distinct per offset."""
+    return WorkerMetadata(
+        uid=uuid.uuid4(),
+        address=f"127.0.0.1:{50200 + offset}",
+        pid=9100 + offset,
+        version=protocol.__version__,
+    )
+
+
+def _recording_connection(mocker: MockerFixture, label, record):
+    """Build a mock connection that appends ``label`` to ``record`` per dispatch.
+
+    Each dispatch returns a stream yielding ``label``, so a test can
+    tell which worker served it.
+    """
+    connection = mocker.MagicMock(spec=WorkerConnection)
+
+    async def _dispatch(task, *, timeout=None):
+        record.append(label)
+
+        async def _stream():
+            yield label
+
+        return _stream()
+
+    connection.dispatch = _dispatch
+    return connection
+
+
+def _patch_connections(mocker: MockerFixture, connections):
+    """Make the proxy connect to ``connections``, keyed by worker address."""
+    mocker.patch.object(
+        wp,
+        "WorkerConnection",
+        side_effect=lambda address, **_: connections[address],
+    )
+
+
+class _PinnedBalancer:
+    """Delegating balancer offering ``uids`` in order, whatever the context holds.
+
+    ``offered[uid]`` is set as each candidate is offered. The proxy acts
+    on the offer without suspending in between, so a test woken by it
+    observes the dispatch already parked on that candidate.
+    """
+
+    def __init__(self, *uids):
+        self.uids = uids
+        self.offered = {uid: asyncio.Event() for uid in uids}
+
+    async def delegate(self, task, *, context):
+        for uid in self.uids:
+            self.offered[uid].set()
+            try:
+                sent = yield uid
+            except Exception:
+                continue
+            if sent is not None:
+                return
+
+
+async def _start_hooked_proxy(
+    *, mocker: MockerFixture, workers, connections, loadbalancer, on_admission
+):
+    """Start a proxy over ``workers`` with ``on_admission``, once all are pooled.
+
+    ``connections`` pair with ``workers`` in order.
+    """
+    _patch_connections(
+        mocker, {m.address: c for m, c in zip(workers, connections, strict=True)}
+    )
+    proxy = WorkerProxy(
+        discovery=wp.ReducibleAsyncIterator(
+            [DiscoveryEvent("worker-added", metadata=m) for m in workers]
+        ),
+        loadbalancer=loadbalancer,
+        lazy=False,
+        quorum=len(workers),
+        on_admission=on_admission,
+    )
+    await proxy.start()
+    return proxy
+
+
 class TestWorkerProxy:
     """Comprehensive test suite for WorkerProxy."""
 
@@ -3725,6 +3821,731 @@ class TestWorkerProxy:
 
         # Cleanup
         await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_start_should_run_admission_hook_once_per_worker_present_at_start(
+        self, mock_proxy_session
+    ):
+        """Test the admission hook runs once for each worker present at start.
+
+        Given:
+            A non-lazy WorkerProxy with an async on_admission hook and a
+            discovery stream announcing two compatible workers
+        When:
+            The proxy is started
+        Then:
+            It should call the hook exactly once per admitted worker,
+            with a handle naming that worker
+        """
+        # Arrange
+        worker_a, worker_b = _admission_worker(0), _admission_worker(1)
+        calls: list[uuid.UUID] = []
+
+        async def hook(worker):
+            calls.append(worker.uid)
+
+        proxy = WorkerProxy(
+            discovery=wp.ReducibleAsyncIterator(
+                [
+                    DiscoveryEvent("worker-added", metadata=worker_a),
+                    DiscoveryEvent("worker-added", metadata=worker_b),
+                ]
+            ),
+            lazy=False,
+            quorum=2,
+            on_admission=hook,
+        )
+
+        # Act
+        await proxy.start()
+        await _drain_until(lambda: len(calls) == 2)
+
+        # Assert
+        assert calls == [worker_a.uid, worker_b.uid]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_start_should_run_admission_hook_when_worker_joins_after_start(
+        self, mock_proxy_session
+    ):
+        """Test the admission hook runs for a worker admitted after start.
+
+        Given:
+            A started WorkerProxy with an on_admission hook that has
+            already run for its first worker
+        When:
+            Discovery announces a second worker after the proxy started
+        Then:
+            It should call the hook once for the late joiner
+        """
+        # Arrange
+        worker_a, worker_b = _admission_worker(0), _admission_worker(1)
+        calls: list[uuid.UUID] = []
+
+        async def hook(worker):
+            calls.append(worker.uid)
+
+        stream = _SteppedDiscovery()
+        proxy = WorkerProxy(discovery=stream, lazy=False, quorum=0, on_admission=hook)
+        await proxy.start()
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker_a))
+        await _drain_until(lambda: calls == [worker_a.uid])
+
+        # Act
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker_b))
+        await _drain_until(lambda: len(calls) == 2)
+
+        # Assert
+        assert calls == [worker_a.uid, worker_b.uid]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_start_should_run_admission_hook_when_hook_is_plain_function(
+        self, mock_proxy_session
+    ):
+        """Test a synchronous admission hook is called like an async one.
+
+        Given:
+            A started WorkerProxy whose on_admission hook is a plain
+            function
+        When:
+            Discovery announces a compatible worker
+        Then:
+            It should call the hook once with a handle naming the worker
+        """
+        # Arrange
+        worker = _admission_worker(0)
+        calls: list[uuid.UUID] = []
+
+        def hook(admitted):
+            calls.append(admitted.uid)
+
+        stream = _SteppedDiscovery()
+        proxy = WorkerProxy(discovery=stream, lazy=False, quorum=0, on_admission=hook)
+        await proxy.start()
+
+        # Act
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker))
+        await _drain_until(lambda: len(calls) == 1)
+
+        # Assert
+        assert calls == [worker.uid]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_start_should_not_rerun_admission_hook_when_held_worker_updated(
+        self, mock_proxy_session
+    ):
+        """Test a refresh of a held worker does not run the hook again.
+
+        Given:
+            A started WorkerProxy with an on_admission hook that has run
+            for its one admitted worker
+        When:
+            Discovery sends a worker-updated event for that worker,
+            followed by a worker-added event for a second worker
+        Then:
+            It should call the hook only for the second worker — a hook
+            scheduled by the refresh would have run before the second
+            worker's
+        """
+        # Arrange
+        worker_a, worker_b = _admission_worker(0), _admission_worker(1)
+        calls: list[uuid.UUID] = []
+
+        async def hook(worker):
+            calls.append(worker.uid)
+
+        stream = _SteppedDiscovery()
+        proxy = WorkerProxy(discovery=stream, lazy=False, quorum=0, on_admission=hook)
+        await proxy.start()
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker_a))
+        await _drain_until(lambda: calls == [worker_a.uid])
+        refreshed_a = replace(worker_a, pid=worker_a.pid + 1)
+
+        # Act
+        await stream.apply(DiscoveryEvent("worker-updated", metadata=refreshed_a))
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker_b))
+        await _drain_until(lambda: worker_b.uid in calls)
+
+        # Assert
+        assert proxy.workers == [refreshed_a, worker_b]
+        assert calls == [worker_a.uid, worker_b.uid]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_start_should_rerun_admission_hook_when_worker_readmitted_after_drop(
+        self, mock_proxy_session
+    ):
+        """Test a worker dropped and admitted again runs the hook again.
+
+        Given:
+            A started WorkerProxy with an on_admission hook that has run
+            for its one admitted worker
+        When:
+            Discovery drops the worker and then announces it again
+        Then:
+            It should call the hook a second time for the re-admitted
+            worker
+        """
+        # Arrange
+        worker = _admission_worker(0)
+        calls: list[uuid.UUID] = []
+
+        async def hook(admitted):
+            calls.append(admitted.uid)
+
+        stream = _SteppedDiscovery()
+        proxy = WorkerProxy(discovery=stream, lazy=False, quorum=0, on_admission=hook)
+        await proxy.start()
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker))
+        await _drain_until(lambda: calls == [worker.uid])
+
+        # Act
+        await stream.apply(DiscoveryEvent("worker-dropped", metadata=worker))
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker))
+        await _drain_until(lambda: len(calls) == 2)
+
+        # Assert
+        assert proxy.workers == [worker]
+        assert calls == [worker.uid, worker.uid]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_start_should_rerun_admission_hook_when_worker_readmitted_by_gate(
+        self, mock_proxy_session, mocker: MockerFixture
+    ):
+        """Test a worker evicted by the gate and re-admitted runs the hook again.
+
+        Given:
+            A started WorkerProxy with an on_admission hook that has run
+            for its one admitted worker
+        When:
+            A worker-updated event makes the worker version-incompatible,
+            evicting it, and a further update makes it compatible again
+        Then:
+            It should call the hook a second time for the re-admitted
+            worker
+        """
+        # Arrange
+        mocker.patch.object(protocol, "__version__", "1.0.0")
+        worker = replace(_admission_worker(0), version="1.0.0")
+        incompatible = replace(worker, version="2.0.0")
+        compatible = replace(worker, version="1.0.0", pid=worker.pid + 1)
+        calls: list[uuid.UUID] = []
+
+        async def hook(admitted):
+            calls.append(admitted.uid)
+
+        stream = _SteppedDiscovery()
+        proxy = WorkerProxy(
+            discovery=stream,
+            credentials=None,
+            lazy=False,
+            quorum=0,
+            on_admission=hook,
+        )
+        await proxy.start()
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker))
+        await _drain_until(lambda: calls == [worker.uid])
+
+        # Act
+        await stream.apply(DiscoveryEvent("worker-updated", metadata=incompatible))
+        assert proxy.workers == []
+        await stream.apply(DiscoveryEvent("worker-updated", metadata=compatible))
+        await _drain_until(lambda: len(calls) == 2)
+
+        # Assert
+        assert proxy.workers == [compatible]
+        assert calls == [worker.uid, worker.uid]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_start_should_not_run_admission_hook_when_lease_refuses_worker(
+        self, mock_proxy_session
+    ):
+        """Test a worker the lease refuses never reaches the hook.
+
+        Given:
+            A started WorkerProxy with lease=1 and an on_admission hook,
+            already holding one worker
+        When:
+            Discovery announces a second worker, then drops the first
+            and announces a third
+        Then:
+            It should call the hook for the first and third workers
+            only — the refused second worker is never admitted
+        """
+        # Arrange
+        worker_a = _admission_worker(0)
+        refused = _admission_worker(1)
+        worker_c = _admission_worker(2)
+        calls: list[uuid.UUID] = []
+
+        async def hook(admitted):
+            calls.append(admitted.uid)
+
+        stream = _SteppedDiscovery()
+        proxy = WorkerProxy(
+            discovery=stream, lease=1, lazy=False, quorum=0, on_admission=hook
+        )
+        await proxy.start()
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker_a))
+        await _drain_until(lambda: calls == [worker_a.uid])
+
+        # Act
+        await stream.apply(DiscoveryEvent("worker-added", metadata=refused))
+        await stream.apply(DiscoveryEvent("worker-dropped", metadata=worker_a))
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker_c))
+        await _drain_until(lambda: worker_c.uid in calls)
+
+        # Assert
+        assert proxy.workers == [worker_c]
+        assert calls == [worker_a.uid, worker_c.uid]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_start_should_meet_quorum_when_admission_hook_still_running(
+        self, mock_proxy_session
+    ):
+        """Test a worker counts toward quorum while its hook runs.
+
+        Given:
+            A non-lazy WorkerProxy with quorum=1 and an on_admission
+            hook that blocks until released, and a discovery stream
+            announcing one worker
+        When:
+            The proxy is started
+        Then:
+            It should complete the start with the worker in workers
+            while the hook is still running
+        """
+        # Arrange
+        worker = _admission_worker(0)
+        hook_started = asyncio.Event()
+        hook_finished = asyncio.Event()
+
+        async def hook(admitted):
+            hook_started.set()
+            await asyncio.Event().wait()
+            hook_finished.set()
+
+        proxy = WorkerProxy(
+            discovery=wp.ReducibleAsyncIterator(
+                [DiscoveryEvent("worker-added", metadata=worker)]
+            ),
+            lazy=False,
+            quorum=1,
+            on_admission=hook,
+        )
+
+        # Act
+        async with asyncio.timeout(5):
+            await proxy.start()
+            await hook_started.wait()
+
+        # Assert
+        assert proxy.workers == [worker]
+        assert not hook_finished.is_set()
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_send_immediately_when_no_admission_hook(
+        self, mock_proxy_session, mock_wool_task, mocker: MockerFixture
+    ):
+        """Test a proxy without an admission hook dispatches as before.
+
+        Given:
+            A started WorkerProxy with the default on_admission of None
+            and one worker
+        When:
+            dispatch() is called
+        Then:
+            It should send the task to the worker's connection and
+            return its stream
+        """
+        # Arrange
+        worker = _admission_worker(0)
+        sent: list[str] = []
+        proxy = await _start_hooked_proxy(
+            mocker=mocker,
+            workers=[worker],
+            connections=[_recording_connection(mocker, "A", sent)],
+            loadbalancer=_PinnedBalancer(worker.uid),
+            on_admission=None,
+        )
+
+        # Act
+        async with asyncio.timeout(5):
+            stream = await proxy.dispatch(mock_wool_task)
+            results = [result async for result in stream]
+
+        # Assert
+        assert results == ["A"]
+        assert sent == ["A"]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_hold_routed_dispatch_until_admission_hook_finishes(
+        self, mock_proxy_session, mock_wool_task, mocker: MockerFixture
+    ):
+        """Test a dispatch routed to a worker waits for that worker's hook.
+
+        Given:
+            A started WorkerProxy whose on_admission hook for its one
+            worker blocks until released, and a balancer routing to that
+            worker
+        When:
+            dispatch() is called while the hook runs, and the hook is
+            then released
+        Then:
+            It should not reach the worker's connection until the hook
+            finishes, then send the task there
+        """
+        # Arrange
+        worker = _admission_worker(0)
+        order: list[str] = []
+        release = asyncio.Event()
+
+        async def hook(admitted):
+            await release.wait()
+            order.append("hook")
+
+        balancer = _PinnedBalancer(worker.uid)
+        proxy = await _start_hooked_proxy(
+            mocker=mocker,
+            workers=[worker],
+            connections=[_recording_connection(mocker, "dispatch", order)],
+            loadbalancer=balancer,
+            on_admission=hook,
+        )
+
+        # Act
+        dispatching = asyncio.create_task(proxy.dispatch(mock_wool_task))
+        await balancer.offered[worker.uid].wait()
+        held = list(order)
+        release.set()
+        async with asyncio.timeout(5):
+            stream = await dispatching
+            results = [result async for result in stream]
+
+        # Assert
+        assert held == []
+        assert order == ["hook", "dispatch"]
+        assert results == ["dispatch"]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_not_delay_other_worker_when_admission_hook_slow(
+        self, mock_proxy_session, mock_wool_task, mocker: MockerFixture
+    ):
+        """Test a blocked hook on one worker does not hold another's dispatch.
+
+        Given:
+            A started WorkerProxy over workers A and B whose on_admission
+            hook blocks indefinitely for A and returns at once for B,
+            and a balancer routing to B
+        When:
+            dispatch() is called
+        Then:
+            It should complete on B while A's hook is still running
+        """
+        # Arrange
+        worker_a, worker_b = _admission_worker(0), _admission_worker(1)
+        sent: list[str] = []
+        a_started = asyncio.Event()
+        a_finished = asyncio.Event()
+
+        async def hook(admitted):
+            if admitted.uid == worker_a.uid:
+                a_started.set()
+                await asyncio.Event().wait()
+                a_finished.set()
+
+        proxy = await _start_hooked_proxy(
+            mocker=mocker,
+            workers=[worker_a, worker_b],
+            connections=[
+                _recording_connection(mocker, "A", sent),
+                _recording_connection(mocker, "B", sent),
+            ],
+            loadbalancer=_PinnedBalancer(worker_b.uid),
+            on_admission=hook,
+        )
+        await a_started.wait()
+
+        # Act
+        async with asyncio.timeout(5):
+            stream = await proxy.dispatch(mock_wool_task)
+            results = [result async for result in stream]
+
+        # Assert
+        assert results == ["B"]
+        assert sent == ["B"]
+        assert not a_finished.is_set()
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_warn_and_proceed_when_admission_hook_raises(
+        self, mock_proxy_session, mock_wool_task, mocker: MockerFixture
+    ):
+        """Test a failing hook warns and releases the dispatch it held.
+
+        Given:
+            A started WorkerProxy whose on_admission hook for its one
+            worker raises once released, and a dispatch held on that
+            worker
+        When:
+            The hook is released and raises
+        Then:
+            It should emit an AdmissionHookWarning naming the worker's
+            uid, send the held dispatch to that worker, and keep the
+            worker in the pool
+        """
+        # Arrange
+        worker = _admission_worker(0)
+        sent: list[str] = []
+        release = asyncio.Event()
+
+        async def hook(admitted):
+            await release.wait()
+            raise RuntimeError("hook failed")
+
+        balancer = _PinnedBalancer(worker.uid)
+        proxy = await _start_hooked_proxy(
+            mocker=mocker,
+            workers=[worker],
+            connections=[_recording_connection(mocker, "A", sent)],
+            loadbalancer=balancer,
+            on_admission=hook,
+        )
+        dispatching = asyncio.create_task(proxy.dispatch(mock_wool_task))
+        await balancer.offered[worker.uid].wait()
+
+        # Act
+        with pytest.warns(wool.AdmissionHookWarning, match=str(worker.uid)):
+            release.set()
+            async with asyncio.timeout(5):
+                stream = await dispatching
+                results = [result async for result in stream]
+
+        # Assert
+        assert results == ["A"]
+        assert sent == ["A"]
+        assert proxy.workers == [worker]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_warn_and_proceed_when_admission_hook_times_out(
+        self, mock_proxy_session, mock_wool_task, mocker: MockerFixture
+    ):
+        """Test a hook bounded by asyncio.timeout warns when the bound expires.
+
+        Given:
+            A started WorkerProxy whose on_admission hook waits under an
+            asyncio.timeout, and a dispatch held on its worker
+        When:
+            The hook's timeout expires
+        Then:
+            It should emit an AdmissionHookWarning naming the worker's
+            uid and the TimeoutError, and send the held dispatch to that
+            worker
+        """
+        # Arrange
+        worker = _admission_worker(0)
+        sent: list[str] = []
+        deadlines: list[asyncio.Timeout] = []
+        hook_started = asyncio.Event()
+
+        async def hook(admitted):
+            async with asyncio.timeout(None) as deadline:
+                deadlines.append(deadline)
+                hook_started.set()
+                await asyncio.Event().wait()
+
+        balancer = _PinnedBalancer(worker.uid)
+        proxy = await _start_hooked_proxy(
+            mocker=mocker,
+            workers=[worker],
+            connections=[_recording_connection(mocker, "A", sent)],
+            loadbalancer=balancer,
+            on_admission=hook,
+        )
+        await hook_started.wait()
+        dispatching = asyncio.create_task(proxy.dispatch(mock_wool_task))
+        await balancer.offered[worker.uid].wait()
+
+        # Act
+        with pytest.warns(wool.AdmissionHookWarning) as caught:
+            deadlines[0].reschedule(asyncio.get_running_loop().time())
+            async with asyncio.timeout(5):
+                stream = await dispatching
+                results = [result async for result in stream]
+
+        # Assert
+        (warning,) = caught
+        assert str(worker.uid) in str(warning.message)
+        assert "TimeoutError" in str(warning.message)
+        assert results == ["A"]
+        assert sent == ["A"]
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_should_move_to_next_candidate_when_worker_evicted_in_hook(
+        self, mock_proxy_session, mock_wool_task, mocker: MockerFixture
+    ):
+        """Test evicting a worker mid-hook cancels it and moves its dispatch on.
+
+        Given:
+            A started WorkerProxy over workers A and B whose on_admission
+            hook blocks indefinitely for A, and a dispatch held on A by
+            a balancer offering A then B
+        When:
+            Discovery drops A while its hook runs
+        Then:
+            It should cancel A's hook, which observes CancelledError,
+            and send the dispatch to B without reaching A
+        """
+        # Arrange
+        worker_a, worker_b = _admission_worker(0), _admission_worker(1)
+        sent: list[str] = []
+        a_started = asyncio.Event()
+        a_tasks: list[asyncio.Task] = []
+        a_cancelled: list[bool] = []
+
+        async def hook(admitted):
+            if admitted.uid != worker_a.uid:
+                return
+            a_tasks.append(asyncio.current_task())
+            a_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                a_cancelled.append(True)
+                raise
+
+        _patch_connections(
+            mocker,
+            {
+                worker_a.address: _recording_connection(mocker, "A", sent),
+                worker_b.address: _recording_connection(mocker, "B", sent),
+            },
+        )
+        balancer = _PinnedBalancer(worker_a.uid, worker_b.uid)
+        stream = _SteppedDiscovery()
+        proxy = WorkerProxy(
+            discovery=stream,
+            loadbalancer=balancer,
+            lazy=False,
+            quorum=0,
+            on_admission=hook,
+        )
+        await proxy.start()
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker_a))
+        await stream.apply(DiscoveryEvent("worker-added", metadata=worker_b))
+        await a_started.wait()
+        dispatching = asyncio.create_task(proxy.dispatch(mock_wool_task))
+        await balancer.offered[worker_a.uid].wait()
+
+        # Act
+        await stream.apply(DiscoveryEvent("worker-dropped", metadata=worker_a))
+        async with asyncio.timeout(5):
+            results = [result async for result in await dispatching]
+            await asyncio.wait(a_tasks)
+
+        # Assert
+        assert results == ["B"]
+        assert sent == ["B"]
+        assert a_cancelled == [True]
+        assert a_tasks[0].cancelled()
+
+        # Cleanup
+        await proxy.stop()
+
+    @pytest.mark.asyncio
+    async def test_stop_should_cancel_pending_admission_hooks_without_warning(
+        self, mock_proxy_session
+    ):
+        """Test stopping the proxy cancels running hooks quietly.
+
+        Given:
+            A started WorkerProxy over two workers whose on_admission
+            hooks both block indefinitely
+        When:
+            stop() is called while the hooks run
+        Then:
+            It should cancel both hooks, whose cleanup runs, leave none
+            of their tasks pending, and emit no AdmissionHookWarning
+        """
+        # Arrange
+        worker_a, worker_b = _admission_worker(0), _admission_worker(1)
+        hook_tasks: list[asyncio.Task] = []
+        cleaned_up: list[uuid.UUID] = []
+        both_started = asyncio.Event()
+
+        async def hook(admitted):
+            hook_tasks.append(asyncio.current_task())
+            if len(hook_tasks) == 2:
+                both_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned_up.append(admitted.uid)
+
+        proxy = WorkerProxy(
+            discovery=wp.ReducibleAsyncIterator(
+                [
+                    DiscoveryEvent("worker-added", metadata=worker_a),
+                    DiscoveryEvent("worker-added", metadata=worker_b),
+                ]
+            ),
+            lazy=False,
+            quorum=2,
+            on_admission=hook,
+        )
+        await proxy.start()
+        await both_started.wait()
+
+        # Act
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            await proxy.stop()
+
+        # Assert
+        assert sorted(cleaned_up) == sorted([worker_a.uid, worker_b.uid])
+        assert all(task.cancelled() for task in hook_tasks)
+        assert not set(hook_tasks) & asyncio.all_tasks()
+        assert not [
+            warning
+            for warning in caught
+            if issubclass(warning.category, wool.AdmissionHookWarning)
+        ]
 
     @given(_worker_event_sequence())
     @settings(
@@ -9453,6 +10274,78 @@ class TestWorkerProxy:
         assert restored.quorum == proxy.quorum
         assert restored.quorum_timeout == proxy.quorum_timeout
         assert restored.lazy == proxy.lazy
+
+    def test___wool_reduce___should_succeed_when_admission_hook_unpicklable(self):
+        """Test a proxy whose admission hook cannot be pickled still serializes.
+
+        Given:
+            A static-workers WorkerProxy whose on_admission hook closes
+            over an unpicklable lock
+        When:
+            It is serialized with wool's pickler and restored
+        Then:
+            It should restore as an unstarted proxy keeping its id
+        """
+        # Arrange
+        lock = threading.Lock()
+
+        def hook(admitted):
+            with lock:
+                pass
+
+        proxy = WorkerProxy(workers=[_admission_worker(0)], quorum=0, on_admission=hook)
+
+        # Act
+        restored = cloudpickle.loads(wool.__serializer__.dumps(proxy))
+
+        # Assert
+        assert isinstance(restored, WorkerProxy)
+        assert restored.id == proxy.id
+        assert restored.started is False
+
+    @pytest.mark.asyncio
+    async def test___wool_reduce___should_drop_the_admission_hook(
+        self, mock_proxy_session, mock_wool_task, mocker: MockerFixture
+    ):
+        """Test a proxy's admission hook is not carried across serialization.
+
+        Given:
+            A static-workers WorkerProxy built with an on_admission hook
+            that pickles by reference, so a carried copy would record
+            its calls where the test observes them
+        When:
+            It is serialized with wool's pickler, restored, started, and
+            dispatched to
+        Then:
+            It should serialize without raising and the restored proxy
+            should dispatch to its worker without ever calling the hook
+        """
+        # Arrange
+        worker = _admission_worker(0)
+        sent: list[str] = []
+        _ADMISSION_HOOK_CALLS.clear()
+        _patch_connections(
+            mocker, {worker.address: _recording_connection(mocker, "A", sent)}
+        )
+        proxy = WorkerProxy(
+            workers=[worker],
+            loadbalancer=_PinnedBalancer(worker.uid),
+            lazy=False,
+            on_admission=_recording_admission_hook,
+        )
+
+        # Act
+        restored = cloudpickle.loads(wool.__serializer__.dumps(proxy))
+        async with asyncio.timeout(5):
+            await restored.start()
+            stream = await restored.dispatch(mock_wool_task)
+            results = [result async for result in stream]
+        await restored.stop()
+
+        # Assert
+        assert results == ["A"]
+        assert sent == ["A"]
+        assert _ADMISSION_HOOK_CALLS == []
 
     def test___wool_reduce___should_raise_when_the_subscriber_is_unpicklable(self):
         """Test an unpicklable subscriber fails the proxy's reduction.

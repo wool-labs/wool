@@ -6023,6 +6023,94 @@ class TestWorkerPool:
         _, proxy_kwargs = mock_proxy_cls.call_args
         assert proxy_kwargs["quorum"] == 3
 
+    @pytest.mark.parametrize("quorum", [2, 0, None])
+    @pytest.mark.parametrize("mode", ["default", "spawn", "discovery", "hybrid"])
+    @pytest.mark.asyncio
+    async def test___aenter___should_forward_on_admission_to_proxy(
+        self,
+        mocker: MockerFixture,
+        mock_worker_proxy,
+        mock_local_worker,
+        request: pytest.FixtureRequest,
+        mode,
+        quorum,
+    ):
+        """Test the admission hook is forwarded to WorkerProxy in every mode.
+
+        Given:
+            A WorkerPool in default, spawn-only, discovery-only, or
+            hybrid mode, with a truthy, zero, or None quorum, and an
+            on_admission hook
+        When:
+            The pool context is entered
+        Then:
+            It should pass that very hook as on_admission to
+            WorkerProxy, whichever quorum branch builds the proxy
+        """
+        # Arrange
+        mocker.patch.object(os, "cpu_count", return_value=2)
+        mock_proxy_cls = mocker.patch.object(
+            wp, "WorkerProxy", return_value=mock_worker_proxy
+        )
+
+        async def on_admission(worker):
+            pass
+
+        if mode == "default":
+            mode_kwargs = {}
+        elif mode == "spawn":
+            mode_kwargs = {"spawn": 2}
+        else:
+            # Requested only for discovery modes: the fixture patches
+            # LocalDiscovery, which spawn-only pools also construct.
+            discovery = request.getfixturevalue("mock_discovery_service_for_pool")
+            mode_kwargs = {"discovery": discovery}
+            if mode == "hybrid":
+                mode_kwargs["spawn"] = 2
+
+        # Act
+        async with WorkerPool(**mode_kwargs, quorum=quorum, on_admission=on_admission):
+            pass
+
+        # Assert
+        mock_proxy_cls.assert_called_once()
+        _, proxy_kwargs = mock_proxy_cls.call_args
+        assert proxy_kwargs["on_admission"] is on_admission
+
+    @pytest.mark.parametrize("quorum", [2, None])
+    @pytest.mark.asyncio
+    async def test___aenter___should_forward_no_admission_hook_when_omitted(
+        self,
+        mocker: MockerFixture,
+        mock_worker_proxy,
+        mock_local_worker,
+        quorum,
+    ):
+        """Test an omitted admission hook is forwarded as None.
+
+        Given:
+            A WorkerPool with spawn=2, a truthy or None quorum, and no
+            on_admission argument
+        When:
+            The pool context is entered
+        Then:
+            It should pass on_admission=None to WorkerProxy, so the
+            pool admits workers without running any hook
+        """
+        # Arrange
+        mock_proxy_cls = mocker.patch.object(
+            wp, "WorkerProxy", return_value=mock_worker_proxy
+        )
+
+        # Act
+        async with WorkerPool(spawn=2, quorum=quorum):
+            pass
+
+        # Assert
+        mock_proxy_cls.assert_called_once()
+        _, proxy_kwargs = mock_proxy_cls.call_args
+        assert proxy_kwargs["on_admission"] is None
+
     @given(quorum=st.integers(min_value=-100, max_value=-1))
     # No deadline: entry reaches the discovery publish path, whose
     # cross-process lock genuinely serializes, so a per-example timing
