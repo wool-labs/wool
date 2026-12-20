@@ -54,6 +54,8 @@ from wool.runtime.typing import Factory
 from wool.runtime.typing import Undefined
 from wool.runtime.typing import UndefinedType
 from wool.runtime.typing import resolved
+from wool.runtime.worker.admission import AdmissionHook
+from wool.runtime.worker.admission import _Admission
 from wool.runtime.worker.auth import WorkerCredentials
 from wool.runtime.worker.auth import WorkerCredentialsProvider
 from wool.runtime.worker.auth import current_credentials
@@ -433,6 +435,44 @@ class WorkerProxy:
         that is never met surfaces as `asyncio.TimeoutError` from that
         dispatch. When ``False``, both happen in `start`, and the
         timeout surfaces there instead.
+    :param on_admission:
+        An optional `~wool.AdmissionHook`, a plain or coroutine function
+        the proxy calls once for every worker it admits, with an
+        `~wool.AdmittedWorker` handle on that worker. Defaults to
+        ``None``: no hook, and no change in behaviour.
+
+        The hook starts as soon as the admission gate and the lease
+        accept the worker, for workers present at start and workers
+        admitted later alike. It runs as a task of its own, so a slow
+        hook delays neither discovery nor other admissions, and hooks
+        for different workers run concurrently. A ``worker-updated``
+        refresh of a worker already held does not run it again; a
+        worker evicted and later admitted again does.
+
+        The worker is a pool member from the moment it is admitted: it
+        appears in `workers` and counts toward ``quorum`` while its hook
+        runs. What the hook controls is ordering on that one worker. A
+        `dispatch` the load balancer routes to it waits until the hook
+        has finished, then proceeds; dispatches routed to other workers
+        are unaffected. The guarantee holds for `LoadBalancerLike`
+        balancers; a deprecated `DispatchingLoadBalancerLike` sends
+        dispatches itself and is not held. Work the hook does itself
+        goes through its handle, which is never held: a `wool.routine`
+        the hook calls directly is routed by the balancer, and if it is
+        routed to the hook's own worker it waits for the hook to finish.
+
+        There is no built-in timeout. A hook that never returns holds
+        the dispatches routed to its worker indefinitely, so bound it
+        yourself, e.g., with `asyncio.timeout`. A hook that raises,
+        timeout included, emits an `~wool.AdmissionHookWarning` naming
+        the worker and releases the dispatches waiting on it; the worker
+        stays in the pool. A worker evicted or dropped while its hook
+        runs has the hook cancelled, and dispatches waiting on it move
+        on to the balancer's next candidate. Stopping the proxy cancels
+        running hooks without a warning.
+
+        The hook belongs to this process: it is not serialized with the
+        proxy, so a proxy restored inside a worker has none.
 
     :raises ValueError:
         If ``quorum`` is negative, ``lease`` is non-positive, ``quorum``
@@ -603,6 +643,7 @@ class WorkerProxy:
         quorum: int | None = DEFAULT_QUORUM,
         quorum_timeout: float | None = DEFAULT_QUORUM_TIMEOUT,
         lazy: bool = DEFAULT_LAZY,
+        on_admission: AdmissionHook | None = None,
     ): ...
 
     @overload
@@ -620,6 +661,7 @@ class WorkerProxy:
         quorum: int | None = DEFAULT_QUORUM,
         quorum_timeout: float | None = DEFAULT_QUORUM_TIMEOUT,
         lazy: bool = DEFAULT_LAZY,
+        on_admission: AdmissionHook | None = None,
     ): ...
 
     @overload
@@ -637,6 +679,7 @@ class WorkerProxy:
         quorum: int | None = DEFAULT_QUORUM,
         quorum_timeout: float | None = DEFAULT_QUORUM_TIMEOUT,
         lazy: bool = DEFAULT_LAZY,
+        on_admission: AdmissionHook | None = None,
     ): ...
 
     def __init__(
@@ -655,6 +698,7 @@ class WorkerProxy:
         quorum: int | None = DEFAULT_QUORUM,
         quorum_timeout: float | None | UndefinedType = Undefined,
         lazy: bool = DEFAULT_LAZY,
+        on_admission: AdmissionHook | None = None,
     ):
         if not (pool_uri or discovery or workers):
             raise ValueError(
@@ -698,6 +742,8 @@ class WorkerProxy:
         self._lease = lease
         self._quorum = quorum
         self._quorum_timeout = quorum_timeout
+        # Deliberately not serialized; see the ``on_admission`` parameter.
+        self._on_admission = on_admission
         self._proxy_token: Token[WorkerProxy | None] | None = None
         # Cannot ride the start stack: a lazy proxy's enter outlives its
         # start.
@@ -820,6 +866,12 @@ class WorkerProxy:
         self._loadbalancer_context: LoadBalancerContext | None = None
         self._handshake_throttle: _HandshakeWarningThrottle | None = None
         self._workers_changed: asyncio.Event | None = None
+        #: The current admission of each worker admitted while a hook is
+        #: configured, keyed by uid.
+        self._admissions: dict[uuid.UUID, _Admission] | None = None
+        #: Every hook task not yet finished, evicted workers' included,
+        #: so a stop can wait them out.
+        self._admission_tasks: set[asyncio.Task[None]] | None = None
 
     async def __aenter__(self):
         """Enter the proxy context and set it as the active proxy.
@@ -1083,6 +1135,11 @@ class WorkerProxy:
             # fresh one.
             self._handshake_throttle = _HandshakeWarningThrottle()
             self._workers_changed = asyncio.Event()
+            admissions = self._admissions = {}
+            admission_tasks = self._admission_tasks = set()
+            # Pushed before the sentinel's exit so it unwinds after it:
+            # with the reconcile loop stopped, no hook starts behind it.
+            stack.push_async_callback(self._end_admissions, admissions, admission_tasks)
             readiness = self._bind_ready = _BindReadiness()
             self._sentinel_task = asyncio.create_task(self._worker_sentinel(readiness))
             # So one future answers a waiting dispatch either way; see
@@ -1197,6 +1254,10 @@ class WorkerProxy:
         back to the balancer via ``asend``/``athrow``.  For the
         deprecated `DispatchingLoadBalancerLike`, dispatch is
         delegated to the balancer's legacy ``dispatch`` method.
+
+        A candidate whose ``on_admission`` hook is still running is
+        held until the hook finishes, and one that leaves meanwhile is
+        treated as departed; see the ``on_admission`` parameter.
 
         When ``lazy=True``, the proxy is started on first dispatch —
         which runs the quorum wait.  Subsequent dispatches do not
@@ -1434,10 +1495,12 @@ class WorkerProxy:
         assert self._loadbalancer_context is not None
         assert self._handshake_throttle is not None
         assert self._workers_changed is not None
+        assert self._admissions is not None
         # Snapshot before the awaits — see _evict.
         ctx = self._loadbalancer_context
         throttle = self._handshake_throttle
         changed = self._workers_changed
+        admissions = self._admissions
         generator = loadbalancer.delegate(task, context=ctx)
         try:
             try:
@@ -1456,6 +1519,15 @@ class WorkerProxy:
                         raise NoWorkersAvailable()
                     continue
 
+                admission = admissions.get(uid)
+                if admission is not None and not admission.ready.is_set():
+                    # Held until the worker's admission hook finishes —
+                    # see the ``on_admission`` parameter. The worker may
+                    # have left or been admitted anew meanwhile, so the
+                    # same uid is looked up again.
+                    await admission.ready.wait()
+                    continue
+
                 metadata, connection = current
                 try:
                     stream = await connection.dispatch(task, timeout=timeout)
@@ -1464,7 +1536,9 @@ class WorkerProxy:
                     # outer finally, which aclose()s the generator without
                     # eviction.
                     if not isinstance(exc, TransientRpcError):
-                        await self._evict(ctx, throttle, changed, metadata, connection)
+                        await self._evict(
+                            ctx, throttle, changed, admissions, metadata, connection
+                        )
                     elif isinstance(exc, HandshakeError):
                         # Transient by the worker-health contract, so the
                         # split above already skips without eviction; this
@@ -1780,6 +1854,25 @@ class WorkerProxy:
         self._report_sentinel_failure(failure)
         return False
 
+    @staticmethod
+    async def _end_admissions(
+        admissions: dict[uuid.UUID, _Admission],
+        tasks: set[asyncio.Task[None]],
+    ) -> None:
+        """End every admission and wait out the admission hooks still running.
+
+        Each running hook is cancelled, without a warning, and each
+        dispatch waiting on one is released; see the ``on_admission``
+        parameter of `WorkerProxy`.
+        """
+        for admission in admissions.values():
+            admission.depart()
+        admissions.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
+
     async def _unwind(
         self,
         exc_type: type[BaseException] | None,
@@ -1829,6 +1922,8 @@ class WorkerProxy:
         self._handshake_throttle = None
         self._loadbalancer_service = None
         self._workers_changed = None
+        self._admissions = None
+        self._admission_tasks = None
         # Cleared last, after `_cancel_sentinel` has had its chance to
         # report: this unwinds after it does, a proxy reset to NEW can be
         # started again, and what was reported belongs to the run that is
@@ -1843,6 +1938,7 @@ class WorkerProxy:
         context: LoadBalancerContext,
         throttle: _HandshakeWarningThrottle,
         changed: asyncio.Event,
+        admissions: dict[uuid.UUID, _Admission],
         metadata: WorkerMetadata,
         connection: WorkerConnection | None = None,
     ) -> None:
@@ -1851,11 +1947,14 @@ class WorkerProxy:
         Closes the worker's connection now rather than leaving its
         channel to the pool's idle TTL — see `WorkerConnection.close`. A
         close that fails is logged and contained, so a departure cannot
-        propagate into the path that observed it.
+        propagate into the path that observed it. Ends the worker's
+        admission, cancelling a running admission hook; see the
+        ``on_admission`` parameter of `WorkerProxy`.
 
-        The context, throttle, and event are supplied by the caller
-        rather than read from the proxy, so a caller holding a snapshot
-        across an await is not exposed to a concurrent stop's reset.
+        The context, throttle, event, and admissions are supplied by the
+        caller rather than read from the proxy, so a caller holding a
+        snapshot across an await is not exposed to a concurrent stop's
+        reset.
 
         :param context:
             The load-balancer context to remove the worker from.
@@ -1863,6 +1962,8 @@ class WorkerProxy:
             The handshake-warning throttle to forget the worker in.
         :param changed:
             The event that wakes a quorum wait on a membership change.
+        :param admissions:
+            The current admissions, keyed by uid.
         :param metadata:
             The departing worker's record.
         :param connection:
@@ -1876,6 +1977,8 @@ class WorkerProxy:
         context.remove_worker(metadata)
         # Departed the pool — see _HandshakeWarningThrottle.
         throttle.discard(metadata.uid)
+        if (admission := admissions.pop(metadata.uid, None)) is not None:
+            admission.depart()
         changed.set()
         if connection is None:
             return
@@ -1936,9 +2039,14 @@ class WorkerProxy:
         assert self._loadbalancer_context is not None
         assert self._handshake_throttle is not None
         assert self._workers_changed is not None
+        assert self._admissions is not None
+        assert self._admission_tasks is not None
         context = self._loadbalancer_context
         throttle = self._handshake_throttle
         changed = self._workers_changed
+        admissions = self._admissions
+        admission_tasks = self._admission_tasks
+        hook = self._on_admission
 
         # Pinning is gated on the policy being configured — see
         # `WorkerProxy` for the two states. The local reason: a policy is
@@ -1990,7 +2098,9 @@ class WorkerProxy:
                                 uid,
                                 reason,
                             )
-                            await self._evict(context, throttle, changed, event.metadata)
+                            await self._evict(
+                                context, throttle, changed, admissions, event.metadata
+                            )
                         else:
                             # Fires per rescan for standing chaff, so
                             # debug keeps it out of the default log.
@@ -2017,6 +2127,14 @@ class WorkerProxy:
                     else:
                         _logger.debug("Admission gate admitted worker %s", uid)
                         context.add_worker(event.metadata, connect(event.metadata))
+                        if hook is not None:
+                            admission = _Admission(self, context, event.metadata)
+                            admissions[uid] = admission
+                            admission.task = asyncio.create_task(admission.run(hook))
+                            admission_tasks.add(admission.task)
+                            admission.task.add_done_callback(admission_tasks.discard)
                         changed.set()
                 case "worker-dropped":
-                    await self._evict(context, throttle, changed, event.metadata)
+                    await self._evict(
+                        context, throttle, changed, admissions, event.metadata
+                    )

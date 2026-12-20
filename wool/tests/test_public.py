@@ -35,6 +35,10 @@ def test_public_api_completeness_should_match_expected_surface():
     """
     # Arrange
     expected_public_api = {
+        "AdmissionHook",
+        "AdmissionHookWarning",
+        "AdmittedWorker",
+        "WorkerDeparted",
         "IdentifiedBoundWorkerFactory",
         "IdentifiedWorkerFactory",
         "IdleUnavailable",

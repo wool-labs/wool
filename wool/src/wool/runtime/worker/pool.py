@@ -34,6 +34,7 @@ from wool.runtime.typing import R
 from wool.runtime.typing import Undefined
 from wool.runtime.typing import UndefinedType
 from wool.runtime.typing import resolved
+from wool.runtime.worker.admission import AdmissionHook
 from wool.runtime.worker.auth import WorkerCredentials
 from wool.runtime.worker.auth import WorkerCredentialsProvider
 from wool.runtime.worker.auth import normalize_peer
@@ -249,6 +250,12 @@ class WorkerPool:
     :param lazy:
         Forwarded to this pool's `WorkerProxy`, which documents both
         states and where the quorum timeout surfaces in each.
+    :param on_admission:
+        An optional `~wool.AdmissionHook` run once for every worker the
+        pool admits, spawned or discovered, before any routine the load
+        balancer routes to that worker. Forwarded to this pool's
+        `WorkerProxy`, which documents its ordering guarantee, its lack
+        of a built-in timeout, and its failure semantics.
     :raises ValueError:
         If configuration is invalid, CPU count unavailable,
         ``shutdown_timeout`` is not positive, ``identity`` names a
@@ -430,6 +437,20 @@ class WorkerPool:
         async with WorkerPool(spawn=4, quorum=4, quorum_timeout=30, lazy=False):
             result = await task()
 
+    **Per-worker setup on admission:**
+
+    .. code-block:: python
+
+        async def on_admission(worker: wool.AdmittedWorker) -> None:
+            # Bounded by the hook itself; there is no built-in timeout.
+            async with asyncio.timeout(10):
+                await worker.dispatch(warm_cache, config)
+
+
+        async with WorkerPool(spawn=4, on_admission=on_admission):
+            # No routed task reaches a worker before its cache is warm.
+            result = await task()
+
     .. rubric:: Implementation notes
 
     ``shutdown_timeout`` is apportioned across teardown in order:
@@ -473,6 +494,7 @@ class WorkerPool:
         quorum_timeout: float | None = DEFAULT_QUORUM_TIMEOUT,
         shutdown_timeout: float | None = 60.0,
         lazy: bool = DEFAULT_LAZY,
+        on_admission: AdmissionHook | None = None,
     ):
         """Create an ephemeral pool of workers.
 
@@ -503,6 +525,7 @@ class WorkerPool:
         quorum_timeout: float | None = DEFAULT_QUORUM_TIMEOUT,
         shutdown_timeout: float | None = 60.0,
         lazy: bool = DEFAULT_LAZY,
+        on_admission: AdmissionHook | None = None,
     ):
         """Connect to workers a discovery protocol supplies."""
         ...
@@ -524,6 +547,7 @@ class WorkerPool:
         quorum_timeout: float | None = DEFAULT_QUORUM_TIMEOUT,
         shutdown_timeout: float | None = 60.0,
         lazy: bool = DEFAULT_LAZY,
+        on_admission: AdmissionHook | None = None,
     ):
         """Spawn local workers and discover remote ones too."""
         ...
@@ -545,6 +569,7 @@ class WorkerPool:
         quorum_timeout: float | None = DEFAULT_QUORUM_TIMEOUT,
         shutdown_timeout: float | None = 60.0,
         lazy: bool = DEFAULT_LAZY,
+        on_admission: AdmissionHook | None = None,
     ): ...
 
     @overload
@@ -565,6 +590,7 @@ class WorkerPool:
         quorum_timeout: float | None = DEFAULT_QUORUM_TIMEOUT,
         shutdown_timeout: float | None = 60.0,
         lazy: bool = DEFAULT_LAZY,
+        on_admission: AdmissionHook | None = None,
     ): ...
 
     def __init__(
@@ -589,6 +615,7 @@ class WorkerPool:
         quorum_timeout: float | None | UndefinedType = Undefined,
         shutdown_timeout: float | None = 60.0,
         lazy: bool = DEFAULT_LAZY,
+        on_admission: AdmissionHook | None = None,
     ):
         self._workers = {}
         self._provider = WorkerCredentialsProvider.coerce(credentials)
@@ -600,6 +627,7 @@ class WorkerPool:
             else normalize_peer(identity, parameter="identity")
         )
         self._lazy = lazy
+        self._on_admission = on_admission
 
         if size is not None and spawn is not None:
             raise TypeError(
@@ -1226,6 +1254,7 @@ class WorkerPool:
                 quorum=quorum,
                 quorum_timeout=quorum_timeout,
                 lazy=lazy,
+                on_admission=self._on_admission,
             )
         return WorkerProxy(
             discovery=discovery,
@@ -1234,6 +1263,7 @@ class WorkerPool:
             lease=lease,
             quorum=None,
             lazy=lazy,
+            on_admission=self._on_admission,
         )
 
 
