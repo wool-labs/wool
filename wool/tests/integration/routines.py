@@ -1821,3 +1821,39 @@ async def probe_subprocess_stderr() -> list[tuple[int | None, str]]:
         _, stderr = await process.communicate()
         results.append((process.returncode, stderr.decode()))
     return results
+
+
+@wool.routine
+async def worker_pid() -> int:
+    """Return the PID of the worker process executing this routine."""
+    return os.getpid()
+
+
+@wool.routine
+async def record_event(path: str, label: str) -> None:
+    """Append ``"<label> <pid>"`` to the file at *path*.
+
+    Gives tests a worker-side log of which worker ran what, in the
+    order the workers ran it.
+    """
+    with open(path, "a") as log:
+        log.write(f"{label} {os.getpid()}\n")
+
+
+@wool.routine
+async def admission_anchor(path: str, label: str):
+    """Hold a stream open on the worker until the caller closes it.
+
+    Appends ``"<label>-open <pid>"`` to the file at *path*, yields
+    ``"ready"``, then parks until cancelled or closed, appending
+    ``"<label>-close <pid>"`` on the way out.
+    """
+    pid = os.getpid()
+    with open(path, "a") as log:
+        log.write(f"{label}-open {pid}\n")
+    try:
+        yield "ready"
+        await asyncio.Event().wait()
+    finally:
+        with open(path, "a") as log:
+            log.write(f"{label}-close {pid}\n")
