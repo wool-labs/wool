@@ -142,7 +142,7 @@ class LanDiscovery(Discovery):
     the two namespaces happen to derive the same service type: the hash
     is short, so a collision is unlikely but possible.
 
-    An instance constructed with an omitted or empty namespace is
+    An instance constructed with an omitted namespace is
     isolated, barring such a collision: it draws a fresh random
     namespace that no other instance draws, in this process or any
     other. That namespace, through the service type derived from it,
@@ -154,9 +154,9 @@ class LanDiscovery(Discovery):
     pass the same explicit, non-empty namespace to discover each other.
 
     :param namespace:
-        Namespace that selects the service type. When omitted or
-        empty, a fresh random namespace is drawn, isolating the
-        instance as described above.
+        Namespace that selects the service type. When omitted,
+        a fresh random namespace is drawn, isolating the
+        instance as described above. An empty string raises :exc:`ValueError`.
     :param advertise_host:
         Controls the host advertised in worker announcements.
 
@@ -220,7 +220,11 @@ class LanDiscovery(Discovery):
             raise ValueError(
                 f"Advertised host must not be a wildcard or empty: {advertise_host!r}"
             )
-        self._namespace = namespace or f"pool-{uuid4().hex}"
+        if namespace is None:
+            namespace = f"pool-{uuid4().hex}"
+        elif not namespace:
+            raise ValueError("Expected a non-empty namespace")
+        self._namespace = namespace
         self._advertise_host = advertise_host
         self._filter = filter
         self._service_type = _namespaced_service_type(self._namespace)
