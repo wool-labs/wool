@@ -531,25 +531,26 @@ class TestLanDiscovery:
             service_info = publisher.services[str(metadata.uid)]
             assert service_info.addresses == [socket.inet_aton("10.4.5.6")]
 
-    @pytest.mark.parametrize(
-        "namespace", [None, ""], ids=["namespace-omitted", "namespace-empty"]
-    )
+    def test___init___rejects_empty_namespace(self):
+        with pytest.raises(ValueError, match="non-empty namespace"):
+            LanDiscovery("")
+
     def test_publisher_should_use_distinct_service_types_when_namespace_unset(
-        self, namespace
+        self
     ):
         """Test separately constructed default instances are isolated.
 
         Given:
             Two LanDiscovery instances constructed separately with an
-            omitted or empty namespace
+            omitted namespace
         When:
             Their publishers' service types are read
         Then:
             It should give each a different service type.
         """
         # Arrange
-        a = LanDiscovery(namespace)
-        b = LanDiscovery(namespace)
+        a = LanDiscovery()
+        b = LanDiscovery()
 
         # Act
         service_type_a = a.publisher.service_type
@@ -630,7 +631,7 @@ class TestLanDiscovery:
         # Assert
         assert service_type_reused == service_type_original
 
-    @given(namespace=st.one_of(st.none(), st.just(""), st.text(min_size=1)))
+    @given(namespace=st.one_of(st.none(), st.text(min_size=1)))
     @settings(max_examples=100)
     def test_publisher_should_use_valid_dns_sd_service_type_when_namespace_arbitrary(
         self, namespace
@@ -638,7 +639,7 @@ class TestLanDiscovery:
         """Test derived service types are well-formed DNS-SD types.
 
         Given:
-            A namespace that is omitted, empty, or any non-empty string,
+            A namespace that is omitted or any non-empty string,
             including arbitrary Unicode and whitespace
         When:
             A LanDiscovery instance is constructed with that namespace
@@ -659,13 +660,13 @@ class TestLanDiscovery:
         assert match is not None
         assert len(match.group(1)) <= 15
 
-    @given(namespace=st.one_of(st.none(), st.just(""), st.text(min_size=1)))
+    @given(namespace=st.one_of(st.none(), st.text(min_size=1)))
     @settings(max_examples=100)
     def test_pickle_should_preserve_namespace_when_namespace_arbitrary(self, namespace):
         """Test a pickled copy stays in the original's namespace.
 
         Given:
-            A LanDiscovery instance constructed with an omitted, empty,
+            A LanDiscovery instance constructed with an omitted
             or arbitrary non-empty namespace
         When:
             The instance is pickled and unpickled
@@ -684,14 +685,14 @@ class TestLanDiscovery:
         assert restored == discovery
         assert restored.publisher.service_type == discovery.publisher.service_type
 
-    @given(namespace=st.one_of(st.none(), st.just(""), st.text(min_size=1)))
+    @given(namespace=st.one_of(st.none(), st.text(min_size=1)))
     @settings(max_examples=100)
     def test_publisher_should_preserve_service_type_when_pickled(self, namespace):
         """Test a pickled publisher stays on its instance's service type.
 
         Given:
             The publisher of a LanDiscovery instance constructed with an
-            omitted, empty, or arbitrary non-empty namespace
+            omitted or arbitrary non-empty namespace
         When:
             The publisher is pickled and unpickled
         Then:
